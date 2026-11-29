@@ -1044,6 +1044,9 @@ def main():
             logger.info(f"User ID: {uid}")
         else:
             logger.warning("Could not resolve user_id from api_key — force_restart/project queries may fail")
+            # 서버가 401 을 돌려준 것이면(네트워크 오류가 아니라) 원인을 말하는 한 줄을 남긴다
+            from daemon.api import warn_if_not_connected
+            warn_if_not_connected(config.get("api_key", ""), force=True)
 
         # 추가 기기(한 계정 · 여러 기기): 자기 몫 프로젝트의 턴만 돌린다. 계정 전체를 다루는 일은 본기기 것이다.
         is_device = bool(g.DEVICE_NAME)

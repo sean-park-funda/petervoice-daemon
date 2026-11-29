@@ -11,7 +11,20 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from daemon.globals import config, logger
+from daemon import auth_notice
+from daemon.globals import DAEMON_VERSION, config, logger
+
+# 연속 401 을 세어 「이 기기는 연결되지 않았습니다」를 로그에 남긴다 (auth_notice.py)
+_auth_streak = auth_notice.AuthStreak()
+
+
+def warn_if_not_connected(api_key: str, force: bool = False) -> None:
+    """401 이 이어지고 있으면 원인을 말하는 한 줄을 남긴다. force 는 시작 때의 첫 확인용."""
+    try:
+        if _auth_streak.due(force=force):
+            logger.error(auth_notice.message(_auth_streak.streak, api_key))
+    except Exception:
+        pass
 
 # Module-level session with connection pooling and keep-alive.
 # Reusing TCP connections prevents TIME_WAIT port exhaustion on long-running daemons.
@@ -90,6 +103,8 @@ def api_request(api_key: str, method: str, path: str, body: dict | None = None, 
         "Authorization": f"Bearer {api_key}",
         "X-Api-Key": api_key,
         "Content-Type": "application/json",
+        # 서버가 「모르는 키로 두드리는 설치」를 기록할 때 어느 판인지 같이 적는다 (값은 git HEAD 앞자리)
+        "X-PV-Version": DAEMON_VERSION,
     }
     try:
         resp = _get_session().request(
@@ -99,6 +114,9 @@ def api_request(api_key: str, method: str, path: str, body: dict | None = None, 
             headers=headers,
             timeout=timeout,
         )
+        _auth_streak.note(resp.status_code)
+        if resp.status_code == 401:
+            warn_if_not_connected(api_key)
         if not resp.ok:
             body_text = resp.text[:200] if resp.text else ""
             logger.error(f"HTTP {resp.status_code} {method} {path}: {body_text}")
