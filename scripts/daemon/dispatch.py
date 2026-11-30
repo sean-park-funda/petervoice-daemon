@@ -265,6 +265,7 @@ class TurnDispatcher:
         self._running = 0
         self._auto_running = 0
         self._seq = itertools.count()
+        self._front_seq = itertools.count(-10**12)   # 되돌려 놓는 메시지용 — 늘 보통 순번보다 앞, 자기들끼리는 넣은 순서
         self._thread: threading.Thread | None = None
         self._merged_turns = 0
         self._merged_msgs = 0
@@ -290,10 +291,12 @@ class TurnDispatcher:
         self._prio_started = 0
 
     # ── 바깥 API ──
-    def enqueue(self, msg: dict, project: str | None = None):
+    def enqueue(self, msg: dict, project: str | None = None, front: bool = False):
+        """front=True 는 「이미 받았던 메시지를 되돌려 놓는」 경우(실행 중 전달에서 못 읽힌 것 · 태우려다 못 태운 릴레이) —
+        그 사이에 새로 온 메시지보다 앞에 선다(같은 등급 안에서. 사람 → 급한 자동 → 자동 순서는 그대로)."""
         project = project or msg.get("project") or "general"
         auto = is_automatic(msg)
-        item = _Item(next(self._seq), msg, project, auto,
+        item = _Item(next(self._front_seq if front else self._seq), msg, project, auto,
                      prio=auto and is_priority_auto(msg, self._prio_patterns))
         key = supersede_key(msg) if item.auto else None
         dropped: list[_Item] = []
@@ -320,6 +323,33 @@ class TurnDispatcher:
                 except Exception as e:  # 콜백 실패가 대기열을 멈추면 안 된다
                     if self._log:
                         self._log.error(f"[queue] on_superseded failed for #{it.msg.get('id')}: {e}")
+
+    # ── 실행 중 전달(2026-11-30, daemon/live_turns.py)이 쓰는 대기열 조회 ──
+    def waiting_human(self, project: str) -> bool:
+        """그 담당에 줄 선 사람 메시지가 있는가 — 있으면 새 사람 메시지를 실행 중인 턴에 먼저 넣지 않는다(순서 보존)."""
+        with self._cv:
+            return any(it.project == project and not it.auto for it in self._pending)
+
+    def take_waiting_auto(self, project: str, limit: int | None = None, max_chars: int = MERGE_MAX_CHARS) -> list[dict]:
+        """그 담당에 줄 선 「묶을 수 있는 자동 메시지」를 대기열에서 꺼낸다 — 사람 메시지를 실행 중인 턴에 넣을 때 같이 태운다.
+        꺼낸 메시지는 호출자가 책임진다(못 넣었으면 enqueue 로 되돌린다). 하트비트 · 첨부 있는 것 등은 그대로 줄에 남는다."""
+        limit = self.merge_max if limit is None else limit
+        out, size = [], 0
+        with self._cv:
+            if not self.merge_enabled:
+                return out
+            for it in sorted(self._pending, key=lambda x: x.seq):
+                if len(out) >= limit:
+                    break
+                if it.project != project or not it.auto or not is_mergeable(it.msg) or is_bundle(it.msg):
+                    continue
+                n = len(body_text(it.msg))
+                if out and size + n > max_chars:
+                    break
+                self._pending.remove(it)
+                out.append(it.msg)
+                size += n
+        return out
 
     def start(self):
         if self._thread is None:

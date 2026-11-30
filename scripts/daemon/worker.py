@@ -29,11 +29,50 @@ from daemon.claude_runner import run_claude, run_codex, run_gemini, rewrite_for_
 from daemon import codex_seats
 from daemon.queue import enqueue_message, dequeue_message
 from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DEFAULT, BOOT_AUTO_LANES_DEFAULT,
-                             BOOT_GRACE_UPTIME_SEC_DEFAULT)
+                             BOOT_GRACE_UPTIME_SEC_DEFAULT, is_automatic, merge_messages)
+from daemon import live_turns
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
 import external_notice  # scripts/ 바로 아래 (usage_api 와 같은 자리)
 # kanban messages now flow through messages table — no separate kanban import needed
+
+
+def _with_reply_context(msg: dict, text: str) -> str:
+    """댓글 기능 — 원본 메시지 맥락을 프롬프트에 포함."""
+    reply_context = msg.get("reply_context")
+    if not reply_context:
+        return text
+    orig_type = "봇" if reply_context.get("type") == "bot" else "유저"
+    orig_text = reply_context.get("text", "")[:500]
+    return f"[이전 메시지에 대한 댓글입니다]\n> 원본 ({orig_type}): {orig_text}\n\n댓글: {text}"
+
+
+def _with_file_lines(text: str, downloaded_paths: list) -> str:
+    """첨부 파일 경로를 프롬프트 끝에 붙인다."""
+    if not downloaded_paths:
+        return text
+    file_lines = "\n".join(f"- {p}" for p in downloaded_paths)
+    image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+    has_images = any(p.suffix.lower() in image_exts for p in downloaded_paths)
+    has_docs = any(p.suffix.lower() not in image_exts for p in downloaded_paths)
+    if has_images and has_docs:
+        hint = "이미지는 Read 도구로, 문서(xlsx/docx/pdf 등)는 Bash에서 python으로 읽으세요"
+    elif has_docs:
+        hint = "Bash에서 python으로 파일 내용을 읽으세요 (예: openpyxl, python-docx, PyPDF2 등)"
+    else:
+        hint = "Read 도구로 확인하세요"
+    return f"{text}\n\n[첨부 파일 ({hint})]\n{file_lines}"
+
+
+def _plain_chat_text(text: str) -> bool:
+    """실행 중인 턴에 넣어도 되는 평범한 글인가 — 데몬이 가로채 처리하는 것(명령 · 재로그인 · BP 지시 · 검진 키워드)은 평소 경로로 보낸다."""
+    if text.startswith("/"):
+        return False
+    from daemon import relogin, bp
+    from daemon.checkup_trigger import is_checkup_trigger
+    if relogin.is_login_trigger(text) or (relogin.is_pending() and relogin.looks_like_code(text)):
+        return False
+    return not (bp.is_bp_task(text) or is_checkup_trigger(text))
 
 
 class Worker(threading.Thread):
@@ -72,6 +111,12 @@ class Worker(threading.Thread):
             priority_extra_lanes=config.get("auto_priority_extra_lanes", 0))
         self._spawned_ids: set[int] = set()
         self._spawned_lock = threading.Lock()
+        # 실행 중 전달 창구 (2026-11-30, daemon/live_turns.py · config stream_input) — 작업 중인 담당에게 온 사람 메시지를
+        # 그 턴에 넣는 일(복호화 · 첨부 내려받기 · 처리완료 표시)은 폴링 스레드가 아니라 이 한 줄짜리 실행기가 도착순으로 한다.
+        # _lane_pending = 담당별로 창구에 들어가 있는 메시지 수 — 0 이 아니면 뒤에 온 사람 메시지도 창구를 거쳐 순서를 지킨다.
+        self._inject_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-inject")
+        self._lane_pending: dict[str, int] = {}
+        self._lane_lock = threading.Lock()
         # 실제 처리 중인 턴 수 — 종료 드레인 시 main()이 0이 될 때까지 대기
         self._inflight = 0
         self._inflight_lock = threading.Lock()
@@ -133,6 +178,8 @@ class Worker(threading.Thread):
             # 웹 헤더 Codex 선택지 활성화 여부. 기본 ~/.codex 에 로그인이 없어도 좌석 지도에 로그인된 좌석이 있으면 돈다(2026-11-27)
             "codex_available": g.detect_codex_available(seat_login=codex_seats.any_logged_in),
             "gemini_available": g.detect_gemini_available(),  # 제3 엔진(Gemini CLI) 설치+키 여부 (2026-10-14)
+            # 실행 중인 턴에 메시지를 받는 데몬인가 — 웹이 음성 「지금 말하기」 문구를 이 값으로 가른다 (2026-11-30)
+            "mid_turn_input": live_turns.enabled(config, g.IS_WINDOWS),
         }
         if project:
             payload["project"] = project
@@ -148,11 +195,15 @@ class Worker(threading.Thread):
         _turn_parts = external_notice.turn_parts(msg)
         project = msg.get("project", "general") or "general"
 
-        if msg_id in processed_ids:
+        # 실행 중인 턴에 넣었는데 에이전트가 못 읽고 턴이 끝난 메시지 — 처리완료 표시는 넣을 때 이미 했고, 이제 자기 턴으로 돈다
+        _requeued = bool(msg.get("_live_requeue"))
+        if msg_id in processed_ids and not _requeued:
             # 이미 처리한 메시지가 폴에 다시 나타남 = DB 처리완료 마킹이 유실된 좀비.
             # 재마킹하지 않으면 매 폴마다 계속 반환되어 핫루프가 지속된다 (2026-07-06 비용 폭증 원인).
             mark_message_processed(msg_id)
             return
+        if _requeued and not is_automatic(msg):
+            live_turns.post_state([msg_id], "read", project)   # 웹의 「대기 중」 표시를 내린다
         processed_ids.update(turn_ids)
         if len(processed_ids) > 1000:
             processed_ids.clear()
@@ -401,11 +452,7 @@ class Worker(threading.Thread):
             return
 
         # Reply context: 댓글 기능 — 원본 메시지 맥락을 프롬프트에 포함
-        reply_context = msg.get("reply_context")
-        if reply_context:
-            orig_type = "봇" if reply_context.get("type") == "bot" else "유저"
-            orig_text = reply_context.get("text", "")[:500]
-            text = f"[이전 메시지에 대한 댓글입니다]\n> 원본 ({orig_type}): {orig_text}\n\n댓글: {text}"
+        text = _with_reply_context(msg, text)
 
         # 팀원이 보낸 메시지면 맨 위에 발신자 표시 (명령어 처리 뒤라 /명령 매칭을 깨지 않고,
         # 댓글 블록 뒤라 머리말이 "댓글:" 안에 파묻히지 않는다). codex·team 경로도 이 text 를 쓴다.
@@ -415,19 +462,7 @@ class Worker(threading.Thread):
         text = with_sender(msg, text)
 
         # Append file paths to prompt
-        prompt_text = text
-        if downloaded_paths:
-            file_lines = "\n".join(f"- {p}" for p in downloaded_paths)
-            image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
-            has_images = any(p.suffix.lower() in image_exts for p in downloaded_paths)
-            has_docs = any(p.suffix.lower() not in image_exts for p in downloaded_paths)
-            if has_images and has_docs:
-                hint = "이미지는 Read 도구로, 문서(xlsx/docx/pdf 등)는 Bash에서 python으로 읽으세요"
-            elif has_docs:
-                hint = "Bash에서 python으로 파일 내용을 읽으세요 (예: openpyxl, python-docx, PyPDF2 등)"
-            else:
-                hint = "Read 도구로 확인하세요"
-            prompt_text = f"{text}\n\n[첨부 파일 ({hint})]\n{file_lines}"
+        prompt_text = _with_file_lines(text, downloaded_paths)
 
         # 직전 턴이 강제 킬로 끝난 프로젝트면 상태확인 가드를 1회 주입 (계획서 D6)
         from daemon.utils import pop_interrupted_flag
@@ -473,6 +508,7 @@ class Worker(threading.Thread):
         # (없으면 아래 `if timed_out ...` 이 UnboundLocalError 로 팀 프로젝트를 크래시시킴)
         timed_out = False
         _segments: list[str] = []
+        _live_out: list[dict] = []   # 이 턴이 도는 동안 넣은 메시지들(daemon/live_turns.py) — read 가 False 면 못 읽힌 것
         external_notice.reset_dead_end()   # 이 스레드의 앞선 턴이 남긴 표시를 지운다
         if _is_team and process_team_message:
             response, tool_lines = process_team_message(
@@ -486,13 +522,45 @@ class Worker(threading.Thread):
         else:
             # 한 턴에 시각이 다른 발화가 여러 개 나올 수 있다(백그라운드 작업 완료로 턴 재개).
             # 각 발화를 따로 받아 개별 메시지로 보내면 각자의 타임스탬프가 찍힌다.
-            response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments)
+            response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments,
+                                                              live_out=_live_out)
+
+        # 실행 중에 넣은 메시지 정리 — 읽힌 것은 이 턴이 소비했다(답의 reply_to 에 넣고 디스크 큐에서 뺀다).
+        _live_read = [e for e in _live_out if e.get("read")]
+        _live_unread = [e for e in _live_out if not e.get("read")]
+        _live_read_ids = [i for e in _live_read for i in live_turns.entry_ids(e)]
+        msg["_live_ids"] = [i for e in _live_out for i in live_turns.entry_ids(e)]   # _process_message_safe 가 _spawned_ids 에서 뺀다
+        for _e in _live_out:
+            if _e.get("ephemeral"):
+                cleanup_downloads(_e["ephemeral"])
 
         # 종료 드레인 상한 초과로 턴이 kill됨 — 응답 전송/dequeue 없이 종료해
         # 메시지를 큐에 남긴다. 재시작 후 _recover_after_restart가 --resume으로 재처리.
+        # 실행 중에 넣은 메시지도(읽힌 것까지) 디스크 큐에 그대로 둔다 — 답이 나가지 않았으니 재시작 뒤 자기 턴으로 다시 돈다
+        # (읽힌 것은 세션에 한 번 더 들어갈 수 있지만, 잃는 것보다 낫다).
         if response == SHUTDOWN_INTERRUPTED:
             logger.info(f"[{self.bot_name}] msg #{msg_id} interrupted by shutdown — left in queue for auto-resume")
             return
+
+        for _lid in _live_read_ids:
+            dequeue_message(_lid)
+        # 못 읽힌 메시지는 평소 대기열로 돌려보낸다 — 그 사이에 온 메시지보다 앞줄에 서서 자기 턴으로 돈다.
+        # 디스크 큐에서는 빼지 않는다: 넣을 때 서버에 처리완료로 적었으므로 디스크 기록이 유일한 복구 근거다
+        # (그 턴이 끝날 때 process_message 가 뺀다).
+        for _e in _live_unread:
+            for _m in _e.get("msgs") or []:
+                logger.info(f"[{self.bot_name}] mid-turn msg #{_m.get('id')} was not read before the turn ended ({project}) — requeued as its own turn")
+                self._dispatcher.enqueue({**_m, "_live_requeue": True}, front=True)
+        if _live_read_ids:
+            _extra = [i for i in _live_read_ids if i not in turn_ids]
+            # 자동 턴(하트비트 · 릴레이)에 사람 메시지가 끼어들어 읽혔으면 사람 메시지를 reply_to 맨 앞에 둔다 — 서버의
+            # 「조용한 하트비트」 판정이 reply_to[0] 을 보므로, 사람에게 한 답이 접혀 숨는 일이 없게.
+            _human_first = [i for e in _live_read for m in (e.get("msgs") or []) if not is_automatic(m)
+                            for i in [m.get("id")] if i in _extra]
+            if is_automatic(msg) and _human_first:
+                turn_ids = _human_first + turn_ids + [i for i in _extra if i not in _human_first]
+            else:
+                turn_ids = turn_ids + _extra
 
         # 이 턴이 고정 문구(로그인 만료·계정 한도)로 끝났는가 — 러너가 남긴 표시를 꺼내 둔다(안내는 답장·dequeue 뒤에 보낸다)
         _dead_end = external_notice.take_dead_end()
@@ -551,6 +619,8 @@ class Worker(threading.Thread):
                 self.process_message(followup_msg)
             except Exception as e:
                 logger.error(f"[{self.bot_name}] Timeout followup failed: {e}")
+            # 후속 턴이 도는 동안 넣은 메시지의 id 도 이 턴이 쥔 것으로 돌려준다(_spawned_ids 정리용)
+            msg["_live_ids"] = list(msg.get("_live_ids") or []) + list(followup_msg.get("_live_ids") or [])
 
     @staticmethod
     def _is_live_meeting_paragraph(msg: dict) -> bool:
@@ -562,17 +632,108 @@ class Worker(threading.Thread):
     def submit(self, msg: dict):
         """메시지를 처리 줄에 넣는다 — 라이브회의 단락은 전용 줄(즉시 스레드), 나머지는 디스패처 대기열.
 
-        디스패처는 담당마다 한 턴만 스레드에 올리고(줄 선 메시지는 칸을 쥐지 않음), 사람 메시지를 먼저 보낸다."""
+        디스패처는 담당마다 한 턴만 스레드에 올리고(줄 선 메시지는 칸을 쥐지 않음), 사람 메시지를 먼저 보낸다.
+        작업 중인 담당에게 온 사람 메시지는 그 턴에 바로 넣어 본다(실행 중 전달) — 못 넣으면 대기열로 간다."""
         if self._is_live_meeting_paragraph(msg):
             self._live_executor.submit(self._process_message_safe, msg)
             return
+        if self._inject_candidate(msg):
+            project = msg.get("project", "general") or "general"
+            with self._lane_lock:
+                self._lane_pending[project] = self._lane_pending.get(project, 0) + 1
+            self._inject_lane.submit(self._inject_or_enqueue, msg)
+            return
         self._dispatcher.enqueue(msg)
+
+    # ── 실행 중 전달 (2026-11-30 · 계획서 peter-voice docs/plans/2026-11-30-mid-turn-messages.md) ──
+    def _inject_candidate(self, msg: dict) -> bool:
+        """이 메시지를 실행 중 전달 창구로 보낼까 — 값싼 판정만 한다(폴링 스레드에서 돈다)."""
+        if not live_turns.enabled(config, g.IS_WINDOWS) or is_automatic(msg) or msg.get("_is_timeout_followup"):
+            return False
+        project = msg.get("project", "general") or "general"
+        with self._lane_lock:
+            if self._lane_pending.get(project):
+                return True    # 앞선 메시지가 창구에 있다 — 순서를 지키려고 같이 창구를 거친다
+        return live_turns.accepting(project)
+
+    def _inject_or_enqueue(self, msg: dict):
+        project = msg.get("project", "general") or "general"
+        try:
+            try:
+                ok = self._inject(msg)
+            except Exception as e:  # noqa: BLE001 — 창구가 실패해도 메시지는 평소 경로로 간다
+                logger.error(f"[{self.bot_name}] mid-turn inject failed for msg {msg.get('id')}: {e}", exc_info=True)
+                ok = False
+            if not ok:
+                self._dispatcher.enqueue(msg)
+        finally:
+            with self._lane_lock:
+                n = self._lane_pending.get(project, 0) - 1
+                if n > 0:
+                    self._lane_pending[project] = n
+                else:
+                    self._lane_pending.pop(project, None)
+
+    def _inject(self, msg: dict) -> bool:
+        """사람 메시지를 그 담당의 실행 중인 턴에 넣는다. 넣었으면 True(대기열에 넣지 않는다)."""
+        project = msg.get("project", "general") or "general"
+        msg_id = msg.get("id")
+        live = live_turns.get(project)
+        if live is None or not live.accepting or shutdown_event.is_set():
+            return False
+        if msg_id in processed_ids or self._dispatcher.waiting_human(project):
+            return False   # 좀비 재폴은 평소 경로가 재마킹한다 · 줄 선 사람 메시지가 있으면 그 뒤에 선다(순서 보존)
+        m = decrypt_message(dict(msg))   # 복사본 — 못 넣으면 원본이 평소 경로로 간다
+        text = (m.get("text") or "").strip()
+        if not _plain_chat_text(text):
+            return False
+        files = m.get("files", [])
+        paths, ephemeral = resolve_files(files) if files else ([], [])
+        if not text and not paths:
+            return False
+        body = _with_file_lines(with_sender(m, _with_reply_context(m, text)), paths)
+        # 같은 담당에 줄 서 있던 릴레이 · 알림은 같이 태운다 — 사람 글과 섞어서 보게 (하트비트는 줄에 남는다)
+        riders = self._dispatcher.take_waiting_auto(project)
+        uid = None
+        try:
+            rider_text = ""
+            if riders:
+                rider_text = merge_messages(riders)["text"] if len(riders) > 1 else (riders[0].get("text") or "").strip()
+            # 디스크 큐에 먼저 적는다(재시작 복구용 · 턴이 끝나면 뺀다) — 넣은 직후 죽어도 기록이 남고,
+            # 턴 끝의 빼기가 먼저 돌아 이미 소비된 메시지가 디스크에 되살아나는 일도 없다
+            for one in [msg] + riders:
+                enqueue_message(one)
+            uid = live.inject(live_turns.mid_turn_text(body, rider_text), [msg] + riders, ephemeral=ephemeral)
+        finally:
+            if not uid:
+                # 못 넣었다(턴이 막 끝났거나 예외) — 꺼냈던 릴레이를 제자리(앞줄)로 되돌리고 디스크 기록을 거둔다
+                for one in [msg] + riders:
+                    dequeue_message(one.get("id"))
+                for r in riders:
+                    self._dispatcher.enqueue(r, front=True)
+                if ephemeral:
+                    cleanup_downloads(ephemeral)
+        if not uid:
+            return False
+        ids = [msg_id] + [r.get("id") for r in riders]
+        processed_ids.update(ids)
+
+        def _mark():   # 서버 표시는 창구(전 담당 공용 1칸)를 막지 않게 따로 — 재폴은 _spawned_ids 가 걸러 준다
+            for i in ids:
+                mark_message_processed(i)
+            live_turns.post_state([msg_id], "queued", project)
+        threading.Thread(target=_mark, daemon=True, name="live-mark").start()
+        logger.info(f"[{self.bot_name}] msg #{msg_id}: delivered into the running turn of {project}"
+                    + (f" (+{len(riders)} waiting auto: {','.join('#' + str(r.get('id')) for r in riders)})" if riders else "")
+                    + f", text={text[:80]}")
+        return True
 
     def queue_stats(self) -> dict:
         return self._dispatcher.stats()
 
     def shutdown_executors(self):
         self._dispatcher.stop()
+        self._inject_lane.shutdown(wait=False, cancel_futures=True)
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._live_executor.shutdown(wait=False, cancel_futures=True)
 
@@ -609,7 +770,7 @@ class Worker(threading.Thread):
             with active_projects_lock:
                 active_projects.discard(project)
             with self._spawned_lock:
-                for _tid in turn_message_ids(msg):
+                for _tid in turn_message_ids(msg) + list(msg.get("_live_ids") or []):
                     self._spawned_ids.discard(_tid)
             with self._inflight_lock:
                 self._inflight -= 1

@@ -50,6 +50,8 @@ from daemon.sessions import (
 from daemon.tasks import get_current_task, get_task_description
 from daemon.advisor import get_advisor, clear_advisor, stderr_blames_advisor
 from daemon import codex_seats
+from daemon import live_turns
+from daemon.dispatch import is_automatic
 from daemon.prompts import get_prompt_file, build_system_prompt, build_connected_services_note, apply_roster_placeholder
 
 
@@ -273,7 +275,42 @@ def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api
     return True
 
 
-def run_claude(
+# ── 실행 중 전달(스트리밍 입력) 문맥 — 한 번의 run_claude 호출(재시도 재귀 포함)이 공유한다 ──
+# 재시도는 같은 스레드에서 run_claude 를 다시 부르므로 스레드 로컬로 잇는다: 새 시도는 앞 시도의 창구를 닫고
+# 「넣었는데 안 읽힌 메시지」를 이어받아 다시 넣는다. 맨 바깥 호출이 끝날 때 남은 것을 live_out 으로 돌려준다.
+_live_tl = threading.local()
+
+
+def run_claude(prompt: str, project: str, *args, live_out: list | None = None, **kwargs):
+    """Claude CLI 한 턴. live_out(리스트)을 넘기면 config `stream_input` 이 켜진 데몬에서 스트리밍 입력으로 띄워
+    실행 중에 메시지를 더 받을 수 있고(daemon/live_turns.py), 끝나면 live_out 에 「실행 중에 넣은 메시지」 항목들이
+    담긴다(항목의 read 가 False 면 에이전트가 못 읽은 것 — 호출자가 평소 대기열로 돌려보낸다)."""
+    ctx = getattr(_live_tl, "ctx", None)
+    if ctx is not None and ctx["project"] == project:
+        return _run_claude(prompt, project, *args, **kwargs)   # 재시도(재귀) — 정리는 맨 바깥 호출이 한다
+    prev_ctx = ctx
+    ctx = _live_tl.ctx = {"project": project, "stream": live_out is not None, "live": None, "read": []}
+    try:
+        return _run_claude(prompt, project, *args, **kwargs)
+    finally:
+        _live_tl.ctx = prev_ctx
+        last = ctx["live"]
+        if last is not None:
+            unread = last.abort()
+            live_turns.unregister(project, last)
+            ctx["read"] += [e for e in last.injected() if e["read"]]
+            if unread and last.proc.poll() is None:
+                # 입력을 닫아도 CLI 가 줄 선 메시지를 이어 돌 수 있다 — 그 메시지는 평소 대기열로 돌려보내므로 두 번 돌지 않게 끝낸다
+                logger.warning(f"[live] {project}: process still alive with {len(unread)} unread mid-turn message(s) — terminating")
+                try:
+                    os.killpg(os.getpgid(last.proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            if live_out is not None:
+                live_out[:] = ctx["read"] + unread
+
+
+def _run_claude(
     prompt: str,
     project: str,
     _retry_count: int = 0,
@@ -327,6 +364,12 @@ def run_claude(
         "--output-format", "stream-json",
         "--verbose",
     ]
+    # 실행 중 전달(2026-11-30): 본 세션 턴만 스트리밍 입력으로 띄운다 — 팀 세션 · 외부 조립 프롬프트 · 데모 · 윈도우는 현행대로.
+    _live_ctx = getattr(_live_tl, "ctx", None)
+    _stream_in = bool(_live_ctx and _live_ctx.get("stream") and live_turns.enabled(config, IS_WINDOWS)
+                      and not is_demo and session_key_override is None and prompt_override is None)
+    if _stream_in:
+        cmd.extend(["--input-format", "stream-json", "--replay-user-messages"])
     if not is_demo:
         cmd.append("--dangerously-skip-permissions")
 
@@ -425,7 +468,8 @@ def run_claude(
     if sid:
         cmd.extend(["--resume", sid])
 
-    cmd.extend(["--", prompt])
+    if not _stream_in:
+        cmd.extend(["--", prompt])   # 스트리밍 입력이면 본문은 stdin 첫 줄로 간다(아래 LiveTurn.first)
     account_config_dir = seat_config_dir(account_name)
     _seat = active_seat()
     if account_config_dir or _seat:
@@ -486,6 +530,7 @@ def run_claude(
         proc = popen_retry_missing_binary(
             lambda c: subprocess.Popen(
                 c,
+                stdin=subprocess.PIPE if _stream_in else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=project_dir,
@@ -501,14 +546,54 @@ def run_claude(
             max_sec=int(config.get("cli_install_timeout_sec", 900) or 900) + 60,
         )
 
+        # ── 실행 중 전달 창구 (스트리밍 입력일 때만) ──
+        # 첫 메시지를 stdin 으로 넣고, 앞 시도(재시도 전)가 넣었는데 못 읽힌 메시지가 있으면 이어서 다시 넣는다.
+        _live = None
+        if _stream_in:
+            _prev_live = _live_ctx.get("live")
+            _carry = []
+            if _prev_live is not None:
+                _carry = _prev_live.abort()
+                _live_ctx["read"] += [e for e in _prev_live.injected() if e["read"]]
+                live_turns.unregister(project, _prev_live)
+            _live = live_turns.LiveTurn(project, proc, logger)
+            _live.first(prompt)
+            for _e in _carry:
+                _live.inject(_e["text"], _e["msgs"], carried=True, ephemeral=_e.get("ephemeral"))
+            _live_ctx["live"] = _live
+            live_turns.register(project, _live)
+            if _carry:
+                logger.info(f"[live] {project}: carried {len(_carry)} unread mid-turn message(s) into the retry")
+        # 스트리밍 입력이면 stdout 을 직접 읽는다 — result 줄이 파이썬 버퍼에 남아 못 보면 입력을 못 닫아 서로 기다린다
+        _lines = live_turns.PipeLines(proc.stdout) if _live is not None else None
+
+        def _reap(timeout: float = 5):
+            """오류로 이 프로세스를 버릴 때 끝나길 기다린다. 스트리밍 입력이면 입력부터 닫고(안 닫으면 안 끝난다),
+            줄 선 메시지를 이어 도느라 안 끝나면 정리한다 — 안 읽힌 메시지는 다음 시도나 호출자가 이어받는다."""
+            if _live is None:
+                proc.wait(timeout=timeout)
+                return
+            _live.abort()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                proc.wait(timeout=timeout)
+
         # ── 멈춤 감지 폴러 (2초 간격, 별도 스레드 — 스트리밍 루프를 API 지연으로 막지 않기 위함) ──
         # 이 턴의 project 와 일치하는(또는 구형 웹의 전역) stop 요청만 잡는다.
+        # 스트리밍 입력에서는 중단 뒤에도 프로세스가 살아 줄 선 메시지를 이어 돌 수 있어, 처리된 뒤(stop_event 해제) 다시 감시한다.
         stop_event = threading.Event()
         def _stop_poller():
             while not shutdown_event.is_set():
                 if proc.poll() is not None:
                     return
                 time.sleep(2.0)
+                if stop_event.is_set():
+                    continue
                 uid = resolve_user_id()
                 if not uid:
                     continue
@@ -518,11 +603,20 @@ def run_claude(
                     continue
                 if sr.get("requested") and (not sr.get("project") or sr.get("project") == project):
                     stop_event.set()
-                    return
         threading.Thread(target=_stop_poller, daemon=True).start()
         stop_initiated = False
         stop_forced = False
         stop_deadline = 0.0
+        _interrupt_rid = None        # 보낸 중단 제어 요청(스트리밍 입력) — result 가 오면 풀린다
+        _interrupt_sent_at = 0.0     # 마지막으로 중단 제어 요청을 보낸 시각
+        _await_queued_since = 0.0    # result 뒤에도 안 읽힌 메시지가 있어 CLI 의 다음 턴을 기다리기 시작한 시각
+
+        def _stop_note() -> str:
+            dirty = count_dirty_files(project_dir)
+            note = "⏹ 작업이 중단되었습니다"
+            if dirty:
+                note += f" — 커밋되지 않은 변경 {dirty}개 파일이 남아 있습니다"
+            return note + ". 이미 실행된 외부 작업(배포·발송 등)은 취소되지 않습니다."
 
         response_text = ""
         _cap_notified = False   # 폭주 상한 알림은 턴당 1회
@@ -556,6 +650,8 @@ def run_claude(
                 if _drain_deadline is None:
                     _drain_sec = config.get("shutdown_drain_sec", 90)
                     _drain_deadline = time.time() + _drain_sec
+                    if _live is not None:
+                        _live.stop_accepting()   # 종료 중에는 실행 중 전달을 더 받지 않는다(새 메시지는 재시작 뒤 평소 경로로)
                     logger.info(f"[{bot_name}] Shutdown requested — draining claude turn for {project} (up to {_drain_sec}s)")
                 elif time.time() >= _drain_deadline:
                     logger.warning(f"[{bot_name}] Drain limit exceeded for {project} — killing claude; message stays queued for auto-resume")
@@ -568,17 +664,24 @@ def run_claude(
             if stop_event.is_set() and not stop_initiated:
                 stop_initiated = True
                 stop_deadline = time.time() + 10
-                logger.info(f"[{bot_name}] Stop requested for {project} — sending SIGINT")
                 uid = resolve_user_id()
                 if uid:
                     clear_stop_requested(uid)
-                try:
-                    if IS_WINDOWS:
-                        proc.terminate()
-                    else:
-                        proc.send_signal(signal.SIGINT)
-                except Exception as e:
-                    logger.warning(f"[{bot_name}] SIGINT failed: {e}")
+                # 스트리밍 입력이면 중단을 제어 요청으로 보낸다 — 도구만 취소되고 프로세스 · 세션은 남아, 줄 선 메시지가
+                # 있으면 이어서 읽는다. 10초 안에 result 가 안 오면 아래 강제 종료로 넘어간다(기존 에스컬레이션 그대로).
+                _interrupt_rid = _live.interrupt() if _live is not None else None
+                if _interrupt_rid:
+                    _interrupt_sent_at = time.time()
+                    logger.info(f"[{bot_name}] Stop requested for {project} — sending interrupt control request")
+                else:
+                    logger.info(f"[{bot_name}] Stop requested for {project} — sending SIGINT")
+                    try:
+                        if IS_WINDOWS:
+                            proc.terminate()
+                        else:
+                            proc.send_signal(signal.SIGINT)
+                    except Exception as e:
+                        logger.warning(f"[{bot_name}] SIGINT failed: {e}")
             if stop_initiated and proc.poll() is None and time.time() > stop_deadline:
                 stop_forced = True
                 logger.warning(f"[{bot_name}] Graceful stop timed out for {project} — killing process group")
@@ -616,6 +719,9 @@ def run_claude(
                 _t.start()
                 _t.join(timeout=2)
                 ready = _line_ready.is_set()
+            elif _lines is not None:
+                raw = _lines.readline(2)
+                ready = raw is not None
             else:
                 # 2초 — 조용한 구간(긴 도구 실행 등)에도 멈춤 요청에 빠르게 반응
                 ready_list, _, _ = select.select([proc.stdout], [], [], 2)
@@ -623,6 +729,12 @@ def run_claude(
             if not ready:
                 if proc.poll() is not None:
                     break
+                if _live is not None and _await_queued_since and time.time() - _await_queued_since > 30:
+                    # 턴은 끝났는데 넣어 둔 메시지를 CLI 가 30초째 안 읽는다 — 입력을 닫아 끝내고, 그 메시지는 평소 대기열로 돌려보낸다
+                    logger.warning(f"[live] {project}: queued mid-turn message(s) not picked up 30s after result — closing input")
+                    _await_queued_since = 0.0
+                    _live.abort()
+                    continue
                 if time.time() - last_activity_time > stdout_timeout:
                     logger.error(f"[{bot_name}] Claude stdout timeout ({stdout_timeout}s) for {project}, killing")
                     proc.kill()
@@ -630,7 +742,8 @@ def run_claude(
                 # (멈춤 처리는 루프 상단의 stop_event 메커니즘이 담당 — 폴러 스레드가 2초 간격 감지)
                 continue
 
-            raw = proc.stdout.readline()
+            if _lines is None:
+                raw = proc.stdout.readline()
             if not raw:
                 break
 
@@ -658,12 +771,30 @@ def run_claude(
 
             etype = event.get("type", "")
 
+            if _live is not None and etype == "user" and event.get("isReplay"):
+                # 넣은 메시지를 에이전트가 읽었다(첫 메시지의 되돌림은 mark_read 가 None)
+                _await_queued_since = 0.0
+                _read = _live.mark_read(event.get("uuid"))
+                if _read:
+                    _rids = [m.get("id") for m in _read["msgs"] if not is_automatic(m)]
+                    logger.info(f"[live] {project}: mid-turn message read after {time.time() - _read['at']:.1f}s "
+                                f"({','.join('#' + str(i) for i in live_turns.entry_ids(_read))})")
+                    live_turns.post_state(_rids, "read", project)
+                continue
+
             if etype == "system" and "session_id" in event:
                 new_session_id = event["session_id"]
 
             if etype == "result":
                 _rusage = event.get("usage", {})
-                if _rusage:
+                if _rusage and _live is not None:
+                    # 스트리밍 입력에서는 한 프로세스가 턴을 여러 번 돌 수 있고(중단 뒤 이어 읽기 등) result 의 usage 는
+                    # 그 턴의 것만 담는다(2026-11-30 실측) — 더한다
+                    total_usage["input"] += _rusage.get("input_tokens", 0) or 0
+                    total_usage["output"] += _rusage.get("output_tokens", 0) or 0
+                    total_usage["cache_read"] += _rusage.get("cache_read_input_tokens", 0) or 0
+                    total_usage["cache_write"] += _rusage.get("cache_creation_input_tokens", 0) or 0
+                elif _rusage:
                     total_usage["input"] = _rusage.get("input_tokens", 0)
                     total_usage["output"] = _rusage.get("output_tokens", 0)
                     total_usage["cache_read"] = _rusage.get("cache_read_input_tokens", 0)
@@ -738,10 +869,39 @@ def run_claude(
                 })
                 last_stream_time = now
 
+            if etype == "result" and _live is not None and (_interrupt_rid or (
+                    event.get("subtype") == "error_during_execution" and time.time() - _interrupt_sent_at < 30)):
+                # 중단 제어 요청을 보낸 뒤의 result — 프로세스는 살아 있다. 중단을 처리한 것으로 닫고 감시를 다시 연다.
+                # (둘째 조건: 중단이 막 끝난 턴을 지나쳐 이어 돌던 다음 턴에 닿은 경우 — 그 result 도 중단으로 읽는다)
+                if _interrupt_rid:
+                    _interrupt_rid = None
+                    stop_initiated = False
+                    stop_event.clear()
+                if event.get("is_error"):
+                    _interrupt_sent_at = 0.0
+                    if "session_id" in event:
+                        new_session_id = event["session_id"]
+                    _note = _stop_note()
+                    _seg = response_text[_seg_start:].strip()
+                    result_segments.append(f"{_seg}\n\n{_note}" if _seg else _note)
+                    response_text = (response_text.rstrip() + "\n\n" + _note) if response_text.strip() else _note
+                    _seg_start = len(response_text)
+                    _pending_boundary = True
+                    if not _live.try_finish():
+                        _await_queued_since = time.time()
+                        logger.info(f"[live] {project}: interrupted — {len(_live.unread())} queued mid-turn message(s) continue in the same process")
+                    continue
+                # (중단이 닿기 전에 턴이 정상으로 끝났다 — 아래 평소 처리로)
+
             if etype == "result":
                 if "session_id" in event:
                     new_session_id = event["session_id"]
                 _rtxt = event.get("result")
+                if _live is not None:
+                    # 턴이 끝났다(오류로 끝난 것도 — 아래 오류 분기가 따로 정리하지 않으면 입력이 열린 채 남는다). 넣었는데 안 읽힌 메시지가 없으면 입력을 닫는다(→ CLI 가 스스로 끝난다 · 백그라운드 작업이
+                    # 남았으면 지금처럼 그것을 기다린다). 있으면 CLI 가 같은 프로세스에서 다음 턴으로 이어 읽으니 그 result 를 기다린다.
+                    if not _live.try_finish():
+                        _await_queued_since = time.time()
                 if _rtxt and not event.get("is_error"):
                     # 한 claude -p 턴에서 result 이벤트가 여러 번 올 수 있다
                     # (run_in_background 서브에이전트 완료 시 턴이 재개되며 두 번째 result 발생).
@@ -790,7 +950,7 @@ def run_claude(
                                 api_request(api_key, "POST", "/api/bot/reply", {
                                     "text": f"(Anthropic 서버 과부하, {wait}초 후 재시도 {_overload_retry + 1}/{MAX_OVERLOAD_RETRIES}...)", "project": project, "is_final": False,
                                 })
-                            proc.wait(timeout=5)
+                            _reap()
                             _release_semaphore()
                             time.sleep(wait)
                             # D9-B: forward team params on retry
@@ -803,7 +963,7 @@ def run_claude(
                     _limit = detect_usage_limit(error_text)
                     if _limit:
                         record_cap_hit(project, f"계정 한도({_limit['kind']}:{_limit['label']})", config)
-                        proc.wait(timeout=5)
+                        _reap()
                         _release_semaphore()
                         if _limit["kind"] == "model":
                             _fb = _fallback_model(model) if _limit_retry == 0 else None
@@ -833,7 +993,7 @@ def run_claude(
                         if conv:
                             _save_session_summary(project, f"[이미지 처리 오류로 자동 리셋 — 최근 대화 원본]\n\n{conv}")
                         reset_session(project, key_override=_sid_key)
-                        proc.wait(timeout=5)
+                        _reap()
                         _release_semaphore()
                         if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
                             return ("(이미지 처리 오류 - 세션이 초기화되었습니다. 다시 말씀해주세요.)", None, tool_lines, False)
@@ -846,7 +1006,7 @@ def run_claude(
                         if conv:
                             _save_session_summary(project, f"[컨텍스트 오버플로우로 자동 리셋 — 최근 대화 원본]\n\n{conv}")
                         reset_session(project, key_override=_sid_key)
-                        proc.wait(timeout=5)
+                        _reap()
                         _release_semaphore()
                         if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
                             return ("(컨텍스트 초과 - 최대 재시도 횟수 초과)", None, tool_lines, False)
@@ -947,11 +1107,7 @@ def run_claude(
 
         # ── 멈춤으로 끝난 턴: 정직한 중단 보고 (계획서 D5/D6/D7) ──
         if stop_initiated:
-            dirty = count_dirty_files(project_dir)
-            note = "⏹ 작업이 중단되었습니다"
-            if dirty:
-                note += f" — 커밋되지 않은 변경 {dirty}개 파일이 남아 있습니다"
-            note += ". 이미 실행된 외부 작업(배포·발송 등)은 취소되지 않습니다."
+            note = _stop_note()
             if stop_forced:
                 # 강제 킬 — 세션 transcript 가 온전치 않을 수 있으니 다음 턴에 상태확인 가드 주입
                 mark_interrupted(project)
