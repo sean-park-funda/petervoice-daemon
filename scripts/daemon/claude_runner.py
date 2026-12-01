@@ -245,9 +245,13 @@ def build_project_prompt(project: str) -> str:
         prompt_file = get_prompt_file(project)
     prompt_content = prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.exists() else ""
 
+    # 인계 메모(이전 세션 컨텍스트)는 새 세션의 시스템 프롬프트에 여기서 한 번만 붙인다.
+    # _run_claude 가 같은 조건으로 한 번 더 붙여 메모가 두 번 들어갔었다(2026-05-14 6e3eafc ~ 2026-12-02).
     session_context = ""
     if not get_session_id(project) and not is_demo:
         session_context = _build_session_context_prompt(project)
+        if session_context:
+            logger.info(f"Injecting session context for {project} ({len(session_context)} chars)")
 
     wiki_index = _load_wiki_index(project)
 
@@ -422,12 +426,8 @@ def _run_claude(
             card_context = build_kanban_card_context(kanban_card)
             prompt = f"{card_context}\n\n---\n\n{prompt}"
     else:
+        # 새 세션의 인계 메모는 build_project_prompt 가 붙인다 — 여기서 다시 붙이지 않는다(두 번 들어간다).
         combined = build_project_prompt(project)
-        if not sid and not project.startswith("demo_"):
-            sc = _build_session_context_prompt(project)
-            if sc:
-                logger.info(f"Injecting session context for {project} ({len(sc)} chars)")
-                combined = combined + "\n\n" + sc if combined else sc
 
     # Workspace rule: pin the agent to its working directory (single source of truth).
     # Covers all paths (project / branch / kanban / team) since project_dir is already resolved.
