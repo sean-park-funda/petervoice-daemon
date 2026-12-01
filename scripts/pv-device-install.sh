@@ -151,7 +151,9 @@ unset DEVICE_KEY
 mkdir -p "$HOME/Library/LaunchAgents"
 CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
 NPM_BIN="$( (npm config get prefix 2>/dev/null || echo /opt/homebrew) )/bin"
-LAUNCHD_PATH="$(printf '%s\n' ${CLAUDE_BIN:+"$(dirname "$CLAUDE_BIN")"} "$NPM_BIN" /opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin | awk '!seen[$0]++' | paste -sd: -)"
+# ~/.local/bin: agent-browser 같은 계정 전용 도구가 놓이는 곳 — 있으면 넣는다(없는 맥의 PATH 는 그대로)
+LOCAL_BIN=""; [[ -d "$HOME/.local/bin" ]] && LOCAL_BIN="$HOME/.local/bin"
+LAUNCHD_PATH="$(printf '%s\n' ${CLAUDE_BIN:+"$(dirname "$CLAUDE_BIN")"} ${LOCAL_BIN:+"$LOCAL_BIN"} "$NPM_BIN" /opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin | awk '!seen[$0]++' | paste -sd: -)"
 # 기본은 낮은 우선순위(맥 주인의 작업을 방해하지 않게). --full-speed 는 이 줄들을 빼 평소 우선순위로 돈다 —
 # 무거운 작업(영상 · 이미지 처리)을 맡는 기기용. ProcessType=Background 는 데몬의 자식까지 CPU · 디스크가 묶인다(rsync 실측 11배).
 if [[ "$FULL_SPEED" == "1" ]]; then PRIORITY_KEYS=""
