@@ -6,7 +6,10 @@
 # 계획서: peter-voice docs/plans/2026-11-26-multi-device-project-placement.md
 #
 # 쓰는 법 (이 맥에서, 기기 열쇠는 표준 입력으로 — 명령줄 인자 · 환경변수로 넘기지 않는다):
-#   bash pv-device-install.sh --name gamemac [--branch main] [--pin-codex] [--label "게임 맥"] < 열쇠파일
+#   bash pv-device-install.sh --name gamemac [--branch main] [--pin-codex] [--full-speed] [--label "게임 맥"] < 열쇠파일
+#     --full-speed: 데몬을 평소 우선순위로 띄운다(기본은 낮은 우선순위 — 맥 주인의 작업을 방해하지 않게). 무거운 작업을 맡는 기기용.
+#     --no-gui-login: 화면에 로그인하지 않는 OS 계정(숨김 계정)용 — user/<uid> 영역에 올린다. 재시동 뒤 올리는 장치는 따로 필요하다.
+#                     --status · --uninstall 에도 같이 준다. 화면 로그인 계정에는 쓰지 않는다(쓰면 멈춘다).
 #   bash pv-device-install.sh --status          # 설치 상태만 본다 (아무것도 바꾸지 않는다)
 #   bash pv-device-install.sh --uninstall       # 상주 작업을 내리고 설정을 지운다 (코드 폴더 · 프로젝트 폴더는 남긴다)
 #
@@ -24,13 +27,15 @@ PLIST_LABEL="com.petervoice.daemon"
 PLIST_PATH="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
 CONFIG="$DAEMON_DIR/config.json"
 
-NAME=""; BRANCH="main"; PIN_CODEX=0; LABEL=""; MODE="install"
+NAME=""; BRANCH="main"; PIN_CODEX=0; LABEL=""; MODE="install"; FULL_SPEED=0; NO_GUI_LOGIN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
     --branch) BRANCH="$2"; shift 2 ;;
     --label) LABEL="$2"; shift 2 ;;
     --pin-codex) PIN_CODEX=1; shift ;;
+    --full-speed) FULL_SPEED=1; shift ;;
+    --no-gui-login) NO_GUI_LOGIN=1; shift ;;
     --status) MODE="status"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
     *) echo "모르는 옵션: $1" >&2; exit 2 ;;
@@ -41,7 +46,17 @@ say() { printf '%s\n' "$*"; }
 die() { printf '실패: %s\n' "$*" >&2; exit 1; }
 py() { /usr/bin/env python3 "$@"; }
 cfg() { py -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get(sys.argv[2], ""))' "$CONFIG" "$1" 2>/dev/null || true; }
-loaded() { launchctl print "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1; }
+# 상주 작업 영역: 화면에 로그인한 계정은 gui/<uid>(지금까지와 같다). 화면 로그인이 없는 계정(숨김 계정 · ssh 로만 쓰는 계정)에는
+# 그 영역이 없어 user/<uid> 에 올린다 — 그때는 등록 파일에 LimitLoadToSessionType=Background 가 있어야 올라간다.
+# user/<uid> 는 --no-gui-login 을 준 설치만 쓴다: 화면 로그인 계정을 ssh 로 설치하다가(그 순간 화면 로그아웃 상태) Background 줄이
+# 박힌 등록 파일이 만들어지면, 다음 화면 로그인 때 데몬이 올라오지 않는다.
+if [[ "$NO_GUI_LOGIN" == "1" ]]; then
+  launchctl print "gui/$(id -u)" >/dev/null 2>&1 && { echo "실패: 이 계정은 화면에 로그인돼 있습니다 — --no-gui-login 없이 설치하세요" >&2; exit 2; }
+  DOMAIN="user/$(id -u)"; SESSION_KEY="    <key>LimitLoadToSessionType</key><string>Background</string>"
+else
+  DOMAIN="gui/$(id -u)"; SESSION_KEY=""
+fi
+loaded() { launchctl print "${DOMAIN}/${PLIST_LABEL}" >/dev/null 2>&1; }
 
 status() {
   say "기기 이름:   $( [[ -f "$CONFIG" ]] && cfg device_name || echo '(설정 없음)')"
@@ -58,7 +73,7 @@ if [[ "$MODE" == "status" ]]; then status; exit 0; fi
 
 if [[ "$MODE" == "uninstall" ]]; then
   [[ -f "$CONFIG" && -n "$(cfg device_name)" ]] || die "이 계정의 데몬은 기기 설치가 아닙니다(device_name 없음) — 건드리지 않습니다"
-  loaded && launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
+  loaded && launchctl bootout "${DOMAIN}/${PLIST_LABEL}" 2>/dev/null || true
   rm -f "$PLIST_PATH" "$CONFIG" "$DAEMON_DIR/.env.secrets"
   say "내렸습니다. 남긴 것: $INSTALL_DIR (코드) · $DAEMON_DIR/projects (프로젝트 폴더) · 로그"
   exit 0
@@ -137,6 +152,11 @@ mkdir -p "$HOME/Library/LaunchAgents"
 CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
 NPM_BIN="$( (npm config get prefix 2>/dev/null || echo /opt/homebrew) )/bin"
 LAUNCHD_PATH="$(printf '%s\n' ${CLAUDE_BIN:+"$(dirname "$CLAUDE_BIN")"} "$NPM_BIN" /opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin | awk '!seen[$0]++' | paste -sd: -)"
+# 기본은 낮은 우선순위(맥 주인의 작업을 방해하지 않게). --full-speed 는 이 줄들을 빼 평소 우선순위로 돈다 —
+# 무거운 작업(영상 · 이미지 처리)을 맡는 기기용. ProcessType=Background 는 데몬의 자식까지 CPU · 디스크가 묶인다(rsync 실측 11배).
+if [[ "$FULL_SPEED" == "1" ]]; then PRIORITY_KEYS=""
+else PRIORITY_KEYS="    <key>ProcessType</key><string>Background</string>
+    <key>LowPriorityBackgroundIO</key><true/>"; fi
 cat > "$PLIST_PATH" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -161,15 +181,15 @@ cat > "$PLIST_PATH" <<PLISTEOF
         <key>HOME</key><string>${HOME}</string>
         <key>LANG</key><string>en_US.UTF-8</string>
     </dict>
-    <key>ProcessType</key><string>Background</string>
-    <key>LowPriorityBackgroundIO</key><true/>
+${PRIORITY_KEYS}
+${SESSION_KEY}
 </dict>
 </plist>
 PLISTEOF
 
-loaded && launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
+loaded && launchctl bootout "${DOMAIN}/${PLIST_LABEL}" 2>/dev/null || true
 sleep 1
-launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" || die "상주 작업을 올리지 못했습니다 — 이 OS 계정이 화면에 로그인돼 있어야 합니다(자동 로그인 확인)"
+launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || die "상주 작업을 올리지 못했습니다 ($DOMAIN) — 이 OS 계정이 화면에 로그인돼 있어야 합니다(자동 로그인 확인). 화면 로그인이 없는 계정이면 --no-gui-login"
 
 # 데몬이 기기 모드로 떴는지 로그로 확인
 for _ in $(seq 1 20); do

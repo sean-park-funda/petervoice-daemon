@@ -326,18 +326,20 @@ def _ensure_tunnel(api_key: str, username: str, cloudflared_path: str) -> str | 
             "StandardErrorPath": str(Path.home() / ".claude-daemon" / "cloudflared-stderr.log"),
         }
 
-        # 기존 plist 언로드
+        # 기존 plist 언로드 (영역: 화면 로그인 계정은 gui/<uid>, 없으면 user/<uid> — daemon/launchd_domain.py)
+        from daemon import launchd_domain
+        _domain = launchd_domain.domain()
         if plist_path.exists():
             subprocess.run(
-                ["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)],
+                ["launchctl", "bootout", _domain, str(plist_path)],
                 capture_output=True
             )
 
         with open(plist_path, "wb") as f:
-            plistlib.dump(plist, f)
+            plistlib.dump(launchd_domain.with_session(plist), f)
 
         subprocess.run(
-            ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)],
+            ["launchctl", "bootstrap", _domain, str(plist_path)],
             capture_output=True
         )
         logger.info(f"[tunnel] cloudflared launchd service started")
@@ -357,7 +359,7 @@ def _ensure_dns_route(api_key: str, username: str, tunnel_id: str):
     result = api_request(api_key, "POST", "/api/tunnel/add-route", body={
         "username": username_slug,
         "project": "",  # 빈 프로젝트 = Home Portal
-        "port": 3000,
+        "port": _portal_port(),
         "tunnelId": tunnel_id,
     })
     if g.DEVICE_NAME:
@@ -525,8 +527,8 @@ def _cloudflared_label() -> str:
 def _kickstart_cloudflared() -> bool:
     """launchctl kickstart로 cloudflared(우리 label만) 재시작. 성공 여부 반환."""
     import subprocess
-    uid = os.getuid()
-    target = f"gui/{uid}/{_cloudflared_label()}"
+    from daemon import launchd_domain
+    target = launchd_domain.target(_cloudflared_label())
     try:
         result = subprocess.run(
             ["launchctl", "kickstart", "-k", target],
@@ -740,8 +742,9 @@ def _check_cloudflared_health():
         logger.warning(f"[tunnel][circuit] half-open trial still failing ({note}) — back to OPEN")
         return
 
-    # 외부 실패 — 로컬 홈포탈(3000) 다운과 구분
-    local_status, local_note = _http_status("http://127.0.0.1:3000/", timeout=4.0)
+    # 외부 실패 — 로컬 홈포탈(기본 3000) 다운과 구분
+    _pport = _portal_port()
+    local_status, local_note = _http_status(f"http://127.0.0.1:{_pport}/", timeout=4.0)
     if local_status is None:
         # 로컬 프로브도 자원 고갈로 실패한 것이면 홈포탈 문제가 아니다 → 복구 금지(악화 방지)
         if _looks_like_resource_exhaustion(local_note):
@@ -755,7 +758,7 @@ def _check_cloudflared_health():
             return
         # 진짜 홈포탈 다운 → 프로세스 복구 경로로(지수 백오프)
         logger.warning(
-            f"[tunnel] external failed ({note}) but localhost:3000 down ({local_note}) "
+            f"[tunnel] external failed ({note}) but localhost:{_pport} down ({local_note}) "
             f"— home portal issue, not tunnel"
         )
         _tunnel_unreachable_streak = 0
@@ -765,7 +768,7 @@ def _check_cloudflared_health():
     _tunnel_unreachable_streak += 1
     logger.warning(
         f"[tunnel] external reachability failed "
-        f"({_tunnel_unreachable_streak} consecutive): {note} (local 3000 OK)"
+        f"({_tunnel_unreachable_streak} consecutive): {note} (local {_pport} OK)"
     )
     if _tunnel_unreachable_streak < _TUNNEL_FAIL_THRESHOLD:
         return  # 아직 임계치 미만 — 일시적 드롭 오탐 방지
@@ -793,10 +796,45 @@ def _check_cloudflared_health():
         _tunnel_unreachable_streak = 0
 
 
-def _foreign_portal_on_port(port: int = 3000) -> bool:
+def _portal_port() -> int:
+    """이 데몬의 홈포탈 포트 — 기본 3000. 기기 데몬은 서버가 기기 줄에 정해 둔 값(config `home_portal_port`)을 쓴다."""
+    from daemon.site_manager import home_portal_port
+    return home_portal_port()
+
+
+def _sync_portal_port(me) -> None:
+    """기기 데몬: 서버(/api/bot/me)가 알려 준 포탈 포트를 config 에 맞춘다 — 같은 맥의 다른 OS 계정이 3000 번을 쓰는 기기는
+    관리자가 기기 줄에 다른 포트를 적어 둔다. 본기기 · 응답에 값이 없으면(옛 서버) 아무것도 바꾸지 않는다."""
+    if not g.DEVICE_NAME or not isinstance(me, dict):
+        return
+    try:
+        port = int(me.get("portal_port"))
+    except (TypeError, ValueError):
+        return
+    if not (1024 <= port <= 65535) or port == _portal_port():
+        return
+    logger.info(f"[home-portal] Device portal port set by the server: {_portal_port()} → {port}")
+    _save_config_fields(home_portal_port=port)
+    config["home_portal_port"] = port
+
+
+def _portal_plist_port() -> int | None:
+    """올라와 있는 홈포탈 등록 파일이 띄우는 포트 (읽지 못하면 None)."""
+    import plistlib
+    from pathlib import Path
+    try:
+        with open(Path.home() / "Library" / "LaunchAgents" / "com.petervoice.home-portal.plist", "rb") as f:
+            args = [str(a) for a in (plistlib.load(f).get("ProgramArguments") or [])]
+        return int(args[args.index("--port") + 1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _foreign_portal_on_port(port: int | None = None) -> bool:
     """이 계정의 홈포탈 서비스가 떠 있지 않은데 포트가 이미 열려 있으면 True (같은 맥의 다른 계정 포탈)."""
     import socket
     import subprocess
+    port = _portal_port() if port is None else port
     try:
         ours = subprocess.run(["launchctl", "list", "com.petervoice.home-portal"], capture_output=True, text=True).returncode == 0
     except Exception:
@@ -850,9 +888,15 @@ def _ensure_home_portal():
         return
 
     try:
+        me = None
+        if g.DEVICE_NAME:
+            # 기기 데몬은 포탈 포트를 서버에서 받는다(기기 줄의 portal_port) — 포트 검사보다 먼저 맞춘다
+            me = api_request(api_key, "GET", "/api/bot/me")
+            _sync_portal_port(me)
         if g.DEVICE_NAME and _foreign_portal_on_port():
-            # 이 맥에서 다른 OS 계정의 포탈이 이미 3000 번을 쓰고 있다. 터널을 띄우면 그 포탈로 이어지므로 시작하지 않는다.
-            logger.error("[home-portal] Port 3000 is already used by another account on this Mac — device portal not started")
+            # 이 맥에서 다른 OS 계정의 포탈이 이미 이 포트를 쓰고 있다. 터널을 띄우면 그 포탈로 이어지므로 시작하지 않는다.
+            # (운영자가 기기 줄의 portal_port 를 비어 있는 포트로 바꾸면 다음 기동 때 그 포트로 뜬다)
+            logger.error(f"[home-portal] Port {_portal_port()} is already used by another account on this Mac — device portal not started")
             return
 
         # 1. cloudflared 설치 확인
@@ -861,8 +905,14 @@ def _ensure_home_portal():
             logger.error("[home-portal] cloudflared required but installation failed")
             return
 
-        # 2. username 조회
-        me = api_request(api_key, "GET", "/api/bot/me")
+        # 2. username 조회 (기기 데몬은 위에서 이미 받았다)
+        if not (me and me.get("username")):
+            me = api_request(api_key, "GET", "/api/bot/me")
+            if g.DEVICE_NAME:
+                _sync_portal_port(me)   # 위의 첫 조회가 실패했던 경우
+                if _foreign_portal_on_port():
+                    logger.error(f"[home-portal] Port {_portal_port()} is already used by another account on this Mac — device portal not started")
+                    return
         if not me or not me.get("username"):
             logger.warning("[home-portal] Could not resolve username from /api/bot/me")
             return
@@ -888,6 +938,10 @@ def _ensure_home_portal():
                 portal_running = result.returncode == 0
             except Exception:
                 pass
+        if portal_running and _portal_plist_port() not in (None, _portal_port()):
+            # 포트가 바뀌었다(기기 줄의 portal_port) — 옛 포트로 떠 있는 포탈을 새 포트로 다시 띄운다
+            logger.info(f"[home-portal] Running on port {_portal_plist_port()}, wanted {_portal_port()} — restarting")
+            portal_running = False
 
         if not portal_running:
             from daemon.site_manager import start_home_portal

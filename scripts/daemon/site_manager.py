@@ -16,6 +16,7 @@ from pathlib import Path
 
 from daemon.globals import config, logger
 from daemon.api import api_request
+from daemon import launchd_domain
 
 SITES_DIR = Path.home() / ".petervoice-sites"
 PLIST_DIR = Path.home() / "Library" / "LaunchAgents"
@@ -91,7 +92,7 @@ LSOF = shutil.which("lsof") or "/usr/sbin/lsof"
 def _job_main_pid(label: str):
     """실행 중인 launchd 잡의 메인 pid (없으면 None)"""
     try:
-        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["launchctl", "print", launchd_domain.target(label)], capture_output=True, text=True, timeout=10)
     except Exception:
         return None
     m = re.search(r"^\s*pid = (\d+)", r.stdout, re.M)
@@ -377,15 +378,15 @@ def _create_launchd_plist(project_id: str, project_dir: str, port: int, framewor
     # 기존 plist가 있으면 먼저 언로드
     if plist_path.exists():
         subprocess.run(
-            ["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)],
+            ["launchctl", "bootout", launchd_domain.domain(), str(plist_path)],
             capture_output=True
         )
 
     with open(plist_path, "wb") as f:
-        plistlib.dump(plist, f)
+        plistlib.dump(launchd_domain.with_session(plist), f)
 
     subprocess.run(
-        ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)],
+        ["launchctl", "bootstrap", launchd_domain.domain(), str(plist_path)],
         capture_output=True
     )
     logger.info(f"[site_manager] launchd loaded: {label} on port {port}")
@@ -406,7 +407,7 @@ def _unload_launchd(project_id: str, port: int = None, project_dir: str = None):
         old_pids |= _site_pids_by_cwd(project_dir)
     if plist_path.exists():
         subprocess.run(
-            ["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)],
+            ["launchctl", "bootout", launchd_domain.domain(), str(plist_path)],
             capture_output=True
         )
         plist_path.unlink()
@@ -536,7 +537,7 @@ def rebuild(project_id: str) -> dict:
     label = _plist_label(project_id)
     old_pids = _snapshot_site_pids(label, port, project_dir)
     subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
+        ["launchctl", "kickstart", "-k", launchd_domain.target(label)],
         capture_output=True
     )
     restart = _reap_old_instance(label, port, old_pids)
@@ -565,8 +566,18 @@ def status() -> list:
 
 # ─── Home Portal ──────────────────────────────────────
 
-HOME_PORTAL_PORT = 3000
+HOME_PORTAL_PORT = 3000   # 기본값 — 실제 포트는 home_portal_port()
 HOME_PORTAL_LABEL = "com.petervoice.home-portal"
+
+
+def home_portal_port() -> int:
+    """홈포탈 포트. 기본 3000 — 기기 데몬은 서버가 기기 줄에 정해 둔 값을 config `home_portal_port` 로 받아 쓴다
+    (같은 맥의 다른 OS 계정이 3000 번을 쓰는 경우. claude_daemon._sync_portal_port). 값이 이상하면 기본값."""
+    try:
+        port = int(config.get("home_portal_port") or HOME_PORTAL_PORT)
+    except (TypeError, ValueError):
+        return HOME_PORTAL_PORT
+    return port if 1024 <= port <= 65535 else HOME_PORTAL_PORT
 
 
 def start_home_portal(username: str = None) -> dict:
@@ -583,6 +594,7 @@ def start_home_portal(username: str = None) -> dict:
         return {"error": f"home-portal.js not found: {portal_script}"}
 
     node_path = shutil.which("node") or "/opt/homebrew/bin/node"
+    port = home_portal_port()
 
     # launchd plist 생성
     log_dir = SITES_DIR / "_home-portal" / "logs"
@@ -590,7 +602,7 @@ def start_home_portal(username: str = None) -> dict:
 
     plist = {
         "Label": HOME_PORTAL_LABEL,
-        "ProgramArguments": [node_path, str(portal_script), "--port", str(HOME_PORTAL_PORT)],
+        "ProgramArguments": [node_path, str(portal_script), "--port", str(port)],
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 10,
@@ -606,15 +618,15 @@ def start_home_portal(username: str = None) -> dict:
     # 기존 plist가 있으면 먼저 언로드
     if plist_path.exists():
         subprocess.run(
-            ["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)],
+            ["launchctl", "bootout", launchd_domain.domain(), str(plist_path)],
             capture_output=True
         )
 
     with open(plist_path, "wb") as f:
-        plistlib.dump(plist, f)
+        plistlib.dump(launchd_domain.with_session(plist), f)
 
     subprocess.run(
-        ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)],
+        ["launchctl", "bootstrap", launchd_domain.domain(), str(plist_path)],
         capture_output=True
     )
 
@@ -630,7 +642,7 @@ def start_home_portal(username: str = None) -> dict:
             body={
                 "username": username_slug,
                 "project": "",  # 빈 프로젝트 = 홈 포탈
-                "port": HOME_PORTAL_PORT,
+                "port": port,
                 "tunnelId": tunnel_id,
             }
         )
@@ -639,8 +651,8 @@ def start_home_portal(username: str = None) -> dict:
     # 기기 데몬(다른 맥)은 서버가 포탈 주소를 정한다 — 받은 주소가 다르면 그것이 맞다
     if isinstance(route, dict) and route.get("url") and route.get("hostname"):
         url, hostname = route["url"], route["hostname"]
-    logger.info(f"[site_manager] Home portal started → {url} (:{HOME_PORTAL_PORT})")
-    return {"url": url, "port": HOME_PORTAL_PORT, "hostname": hostname}
+    logger.info(f"[site_manager] Home portal started → {url} (:{port})")
+    return {"url": url, "port": port, "hostname": hostname}
 
 
 def stop_home_portal() -> dict:
@@ -648,7 +660,7 @@ def stop_home_portal() -> dict:
     plist_path = PLIST_DIR / f"{HOME_PORTAL_LABEL}.plist"
     if plist_path.exists():
         subprocess.run(
-            ["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)],
+            ["launchctl", "bootout", launchd_domain.domain(), str(plist_path)],
             capture_output=True
         )
         plist_path.unlink()

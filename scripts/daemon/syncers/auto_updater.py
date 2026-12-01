@@ -154,10 +154,11 @@ class AutoUpdater(threading.Thread):
         """Restart the Home Portal launchd service (so it reloads native deps/code)."""
         try:
             import os
-            uid = os.getuid()
+            from daemon import launchd_domain
+            _domain = launchd_domain.domain()   # 화면 로그인 계정은 gui/<uid>, 없으면 user/<uid>
             plist = os.path.expanduser("~/Library/LaunchAgents/com.petervoice.home-portal.plist")
-            out = subprocess.run(["launchctl", "bootout", f"gui/{uid}", plist], capture_output=True, text=True)
-            boot = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", plist], capture_output=True, text=True)
+            out = subprocess.run(["launchctl", "bootout", _domain, plist], capture_output=True, text=True)
+            boot = subprocess.run(["launchctl", "bootstrap", _domain, plist], capture_output=True, text=True)
             # 결과 코드를 안 보고 "restarted" 를 찍던 자리 — 실패해도 성공으로 기록돼, 포털이 옛 코드로
             # 계속 도는 것을 아무도 몰랐다 (2026-09-21: 데몬은 최신인데 포털만 구코드인 기기 실측).
             if out.returncode == 0 and boot.returncode == 0:
