@@ -13,6 +13,10 @@ LiveTurn = 한 프로세스의 입력 창구.
     try_finish()        result 이벤트 때: 안 읽힌 메시지가 없으면 입력을 닫는다(→ CLI 가 스스로 끝난다)
     abort()             프로세스가 끝났거나 버릴 때: 입력을 닫고 안 읽힌 메시지를 돌려준다(→ 평소 대기열로)
 
+자동 메시지(릴레이 · 알림)만 넣는 경우(2026-12-01 · config stream_input_auto)는 auto_room() 이 0 보다 클 때만 —
+자동 메시지로 시작했고 사람 글이 끼어들지 않은 턴, 상한(통 수 · 시간 창) 안. 사람이 답을 기다리는 턴에 릴레이 일을 얹으면
+그 답이 릴레이 일이 끝날 때까지 늦어지기 때문이다(답은 턴이 끝나야 나간다).
+
 쓰기는 전용 스레드가 한다 — CLI 가 stdin 을 안 읽어 파이프가 막혀도 메시지를 받는 쪽 스레드가 멈추지 않게.
 잃지 않는 장치: inject 와 try_finish 는 같은 잠금 아래라 「닫는 중에 넣기」가 없고, 넣었는데 안 읽힌 것은
 어떤 경로로 끝나든 abort()/unread() 로 호출자에게 돌아간다.
@@ -69,6 +73,16 @@ MID_TURN_HEADER = (
     "직전인데 뜻이 애매하면 멈추고 물어라.]"
 )
 RIDER_HEADER = "━━━ 같이 와 있던 자동 메시지 (유저 메시지와 함께 보고 판단한다 · 릴레이에는 답장하지 않는다) ━━━"
+# 자동 메시지(릴레이 · 알림)만 실행 중에 넣을 때의 머리말 (2026-12-01 · config stream_input_auto).
+# 유저 글이 아니라는 것과 「순서는 네가 정한다」를 밝힌다 — 뒤의 릴레이가 앞의 것을 바꾸거나 거두는 경우가 이 기능의 까닭이다.
+AUTO_MID_TURN_HEADER = (
+    "[실행 중 전달 — 네가 작업하는 도중에 도착한 자동 메시지(다른 담당의 릴레이 · 알림)다. 유저가 지금 친 글이 아니다. "
+    "지금 하는 일을 바꾸거나 거두는 내용(정정 · 취소 · 추가 정보)이면 바로 반영하고, 별개의 일이면 하던 일을 먼저 끝낸 뒤 "
+    "이 턴에서 이어서 처리해라 — 순서는 네가 정한다. 되돌릴 수 없는 행동(배포 · 발송 · 삭제 · 결제) 직전인데 이 메시지가 "
+    "그 행동과 엇갈리면 멈추고 다시 확인해라. 릴레이에는 답장하지 않는다. 답에는 이 메시지를 어떻게 처리했는지 한 줄로 밝혀라.]"
+)
+AUTO_MAX_DEFAULT = 6            # 한 턴에 넣는 자동 메시지 상한 — 릴레이가 몰리는 담당의 턴이 끝없이 늘어나지 않게
+AUTO_WINDOW_MIN_DEFAULT = 45    # 턴이 이만큼 돌았으면 더 넣지 않는다(시간 제한에 걸리지 않게) — 그 뒤 것은 평소처럼 다음 턴
 
 
 def mid_turn_text(body: str, rider_text: str = "") -> str:
@@ -79,11 +93,21 @@ def mid_turn_text(body: str, rider_text: str = "") -> str:
     return out
 
 
+def auto_mid_turn_text(body: str) -> str:
+    """자동 메시지만 실행 중에 넣을 본문: 머리말 + 릴레이(여러 통이면 묶음 본문)."""
+    return f"{AUTO_MID_TURN_HEADER}\n\n{body}"
+
+
 class LiveTurn:
     def __init__(self, project: str, proc, logger=None):
         self.project = project
         self.proc = proc
         self._log = logger
+        # 자동 메시지 넣기 판정용 (worker._drain_auto_into_live) — 러너가 턴을 띄울 때 채운다
+        self.base_auto = False          # 이 턴을 시작시킨 글이 자동 메시지인가(사람이 답을 기다리는 턴에는 넣지 않는다)
+        self.started = time.time()      # 턴 시작 시각(재시도로 창구를 새로 만들면 러너가 앞 창구 값을 물려준다)
+        self.auto_injected = 0          # 이 턴에 넣은 자동 메시지 통 수(자동만 넣은 것 — 사람 글에 같이 탄 것은 세지 않는다)
+        self.human_injected = False     # 실행 중에 사람 글이 들어왔는가 — 들어왔으면 그 사람이 답을 기다린다
         self._lock = threading.Lock()
         self._accepting = True     # 새 메시지를 받는가
         self._closed = False       # 입력을 닫았는가(닫기 예약 포함)
@@ -130,16 +154,23 @@ class LiveTurn:
         self._send(self._user_line(self.first_uuid, text))
         return self.first_uuid
 
-    def inject(self, text: str, msgs: list, carried: bool = False, ephemeral: list | None = None) -> str | None:
+    def inject(self, text: str, msgs: list, carried: bool = False, ephemeral: list | None = None,
+               auto_only: bool = False) -> str | None:
         """실행 중인 턴에 넣는다. msgs = 이 한 통이 소비하는 원본 메시지들(사람 글 + 같이 탄 자동 메시지).
-        ephemeral = 이 글의 첨부를 내려받은 임시 파일들(턴이 끝나면 호출자가 지운다)."""
+        ephemeral = 이 글의 첨부를 내려받은 임시 파일들(턴이 끝나면 호출자가 지운다).
+        auto_only = 사람 글 없이 자동 메시지만 넣는 것(상한 계산 · 재시도 때 이어받기에 쓴다)."""
         with self._lock:
             if not self._accepting:
                 return None
             uid = str(_uuid.uuid4())
             self._entries[uid] = {"uuid": uid, "text": text, "msgs": list(msgs), "read": False,
-                                  "at": time.time(), "carried": carried, "ephemeral": list(ephemeral or [])}
+                                  "at": time.time(), "carried": carried, "ephemeral": list(ephemeral or []),
+                                  "auto_only": bool(auto_only)}
             self._order.append(uid)
+            if auto_only:
+                self.auto_injected += len(msgs)
+            else:
+                self.human_injected = True
             self._send(self._user_line(uid, text))
             return uid
 
@@ -204,6 +235,15 @@ class LiveTurn:
     def accepting(self) -> bool:
         return self._accepting and not self._closed
 
+    def auto_room(self, limit: int, window_sec: float) -> int:
+        """자동 메시지를 몇 통 더 넣어도 되는가(0 = 넣지 않는다). 사람이 답을 기다리는 턴 · 오래 돈 턴 · 상한에 닿은 턴은 0."""
+        with self._lock:
+            if not self._accepting or self._closed or not self.base_auto or self.human_injected:
+                return 0
+            if window_sec > 0 and time.time() - self.started > window_sec:
+                return 0
+            return max(0, int(limit) - self.auto_injected)
+
     @property
     def closed(self) -> bool:
         return self._closed
@@ -248,6 +288,44 @@ def entry_ids(entry: dict) -> list:
 def enabled(config: dict, is_windows: bool = False) -> bool:
     """이 데몬이 실행 중 전달을 쓰는가 — config `stream_input`(기본 꺼짐). 윈도우는 파이프 select 가 달라 뺀다."""
     return bool(config.get("stream_input")) and not is_windows
+
+
+def auto_enabled(config: dict, is_windows: bool = False) -> bool:
+    """자동 메시지(릴레이 · 알림)도 실행 중인 턴에 넣는가 — config `stream_input_auto`(기본 꺼짐, stream_input 이 켜져 있어야 한다).
+    자동 메시지 묶기를 끈 설치(`merge_auto_messages: false`)에서는 꺼진다 — 도는 턴에 넣는 것도 묶기의 한 가지다."""
+    return (enabled(config, is_windows) and bool(config.get("stream_input_auto"))
+            and bool(config.get("merge_auto_messages", True)))
+
+
+def auto_limits(config: dict) -> tuple[int, float]:
+    """(한 턴 상한 통 수, 넣는 시간 창 초) — 값이 이상하면 기본값.
+    시간 창은 턴 시간 제한(`claude_hard_timeout_sec`)의 절반을 넘지 않는다 — 제한이 15분인 설치에서 14분째에 일을 얹으면
+    그 일이 제한에 잘린다. 창 설정이 0(제한 없음)이어도 이 상한은 적용된다."""
+    try:
+        limit = int(config.get("stream_input_auto_max", AUTO_MAX_DEFAULT))
+    except (TypeError, ValueError):
+        limit = AUTO_MAX_DEFAULT
+    try:
+        window = float(config.get("stream_input_auto_window_min", AUTO_WINDOW_MIN_DEFAULT)) * 60
+    except (TypeError, ValueError):
+        window = AUTO_WINDOW_MIN_DEFAULT * 60
+    window = max(0.0, window)
+    try:
+        hard = float(config.get("claude_hard_timeout_sec", 900) or 900)
+    except (TypeError, ValueError):
+        hard = 900.0
+    if hard > 0:
+        window = min(window, hard / 2) if window > 0 else hard / 2
+    return max(0, limit), window
+
+
+def auto_room(project: str, config: dict) -> int:
+    """그 담당의 실행 중인 턴에 자동 메시지를 몇 통 더 넣어도 되는가."""
+    t = get(project)
+    if t is None:
+        return 0
+    limit, window = auto_limits(config)
+    return t.auto_room(limit, window)
 
 
 _state_q: queue.Queue = queue.Queue()

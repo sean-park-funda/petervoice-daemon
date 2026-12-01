@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """실행 중 전달 시험 (2026-11-30 · daemon/live_turns.py) — 넣은 메시지를 잃지 않는지, 읽힌 것만 이 턴의 답에 묶이는지,
-못 읽힌 것은 평소 대기열로 돌아가는지, 줄 서 있던 릴레이가 사람 메시지에 같이 타는지.
+못 읽힌 것은 평소 대기열로 돌아가는지, 줄 서 있던 릴레이가 사람 메시지에 같이 타는지,
+릴레이만 왔을 때 자동 턴에는 넣고 사람이 기다리는 턴에는 넣지 않는지(④, 2026-12-01).
 
 실행: python3 scripts/test_live_turns.py   (네트워크 · CLI 없음, 2초 안팎)
 실제 CLI 와의 약속(메시지마다 uuid 가 되돌아온다 · 중단 뒤에도 줄 선 메시지는 이어 돈다 · 입력을 닫아도 줄 선 메시지는 돈다)은
@@ -300,6 +301,294 @@ calls.clear()
 w.process_message({"id": 81, "project": "P", "text": "[heartbeat] 점검"})
 replies = [b for (m, path, b) in calls if path == "/api/bot/reply" and b.get("is_final") and b.get("text")]
 check("자동 턴에 끼어든 사람 메시지가 reply_to 맨 앞", replies and replies[0]["reply_to"] == [82, 81, 83])
+
+# ── ④ 자동 메시지(릴레이 · 알림)만 실행 중에 넣기 (2026-12-01 · config stream_input_auto) ─────────
+print("\n[자동 메시지 넣기 — 종류 판정 · 자리 계산]")
+from daemon.dispatch import is_live_auto  # noqa: E402
+
+check("우리 쪽 릴레이 · 자료 수신 알림은 넣을 수 있다",
+      is_live_auto({"id": 1, "text": "[relay from:coo]\n글"}) and is_live_auto({"id": 2, "text": "[자료수신 K1]\n메일"}))
+check("외부 relay · stall-check · 하트비트 · 매니저는 넣지 않는다",
+      not any(is_live_auto({"id": 3, "text": t}) for t in ("[외부 relay @x · ask]\n글", "[stall-check]\n글", "[heartbeat] 점검", "[매니저] 글")))
+check("첨부 릴레이 · 묶음 · 사람 글 · 작업대 실무자 글은 넣지 않는다",
+      not is_live_auto({"id": 4, "text": "[relay from:a]\n글", "files": [{"name": "a"}]})
+      and not is_live_auto({"id": 5, "text": "[자동 메시지 2건 묶음]", "merged_ids": [5, 6]})
+      and not is_live_auto({"id": 7, "text": "사람 글"})
+      and not is_live_auto({"id": 8, "text": "[relay from:axl branch:766]\n[작업대 대화] 실무자 글"}))
+
+p2 = FakeProc()
+lt2 = live_turns.LiveTurn("A", p2)
+lt2.first("첫 메시지")
+check("사람이 시킨 턴에는 자리가 없다", lt2.auto_room(6, 2700) == 0)
+lt2.base_auto = True
+check("자동 턴에는 상한만큼 자리가 있다", lt2.auto_room(6, 2700) == 6)
+lt2.inject("x", [{"id": 101}, {"id": 102}], auto_only=True)
+check("넣은 통 수만큼 줄어든다", lt2.auto_room(6, 2700) == 4 and lt2.auto_injected == 2)
+lt2.started = time.time() - 3000
+check("오래 돈 턴에는 더 넣지 않는다(창 0 은 제한 없음)", lt2.auto_room(6, 2700) == 0 and lt2.auto_room(6, 0) == 4)
+lt2.started = time.time()
+lt2.inject("사람 글", [{"id": 103, "text": "사람 글"}])
+check("실행 중에 사람 글이 들어온 턴에는 더 넣지 않는다", lt2.auto_room(6, 2700) == 0 and lt2.human_injected is True)
+lt2.abort()
+check("설정 — 기본 꺼짐 · stream_input 이 꺼져 있으면 꺼짐 · 값이 이상하면 기본값",
+      live_turns.auto_enabled({"stream_input": True}) is False
+      and live_turns.auto_enabled({"stream_input_auto": True}) is False
+      and live_turns.auto_enabled({"stream_input": True, "stream_input_auto": True}) is True
+      and live_turns.auto_limits({"stream_input_auto_max": "x", "stream_input_auto_window_min": None,
+                                  "claude_hard_timeout_sec": 7200}) == (6, 2700.0)
+      and live_turns.auto_limits({"stream_input_auto_max": 3, "stream_input_auto_window_min": 10,
+                                  "claude_hard_timeout_sec": 7200}) == (3, 600.0))
+check("시간 창은 턴 시간 제한의 절반을 넘지 않는다(기본 제한 15분 → 7.5분, 창 0 이어도)",
+      live_turns.auto_limits({}) == (6, 450.0) and live_turns.auto_limits({"stream_input_auto_window_min": 0}) == (6, 450.0)
+      and live_turns.auto_limits({"claude_hard_timeout_sec": "x"}) == (6, 450.0))
+
+print("\n[워커 — 줄 선 릴레이를 실행 중인 자동 턴에 넣기]")
+for k in ("stream_input_auto", "stream_input_auto_max", "stream_input_auto_window_min"):
+    worker.config.pop(k, None)
+relay_a = {"id": 111, "project": "A", "text": "[relay from:coo]\n첫 릴레이"}
+pa = FakeProc()
+la = live_turns.LiveTurn("A", pa)
+la.base_auto = True
+la.first("[relay from:x]\n이 턴을 시작시킨 릴레이")
+live_turns.register("A", la)
+check("설정이 꺼져 있으면 후보가 아니다", w._auto_inject_candidate(relay_a) is False)
+worker.config["stream_input_auto"] = True
+check("켜면 자동 턴이 도는 담당의 릴레이는 후보", w._auto_inject_candidate(relay_a) is True)
+check("도는 턴이 없는 담당 · 넣지 않는 종류는 후보가 아니다",
+      w._auto_inject_candidate({"id": 112, "project": "Z", "text": "[relay from:coo]\n글"}) is False
+      and w._auto_inject_candidate({"id": 113, "project": "A", "text": "[heartbeat] 점검"}) is False
+      and w._auto_inject_candidate({"id": 114, "project": "A", "text": "[외부 relay @x · ask]\n글"}) is False)
+w._dispatcher._pending.clear()
+for i in (111, 115, 116, 117):
+    worker.processed_ids.discard(i)
+w._dispatcher.enqueue(relay_a)
+w._dispatcher.enqueue({"id": 115, "project": "A", "text": "[외부 relay @x · ask]\n밖에서 온 글"})
+w._dispatcher.enqueue({"id": 116, "project": "A", "text": "[relay from:coo]\n둘째 릴레이"})
+w._dispatcher.enqueue({"id": 117, "project": "A", "text": "[heartbeat] 점검"})
+marked.clear(); disk.clear(); states.clear()
+check("줄 선 릴레이 2통을 넣었다", w._drain_auto_into_live("A") == 2)
+time.sleep(0.2)
+line = pa.lines(2)[1]["message"]["content"]
+check("자동 메시지 머리말 + 도착순 묶음 한 통으로 갔다",
+      line.startswith(live_turns.AUTO_MID_TURN_HEADER) and line.index("첫 릴레이") < line.index("둘째 릴레이")
+      and "밖에서 온 글" not in line and "점검" not in line and live_turns.MID_TURN_HEADER not in line)
+check("외부 relay · 하트비트는 줄에 남는다", [it.msg["id"] for it in w._dispatcher._pending] == [115, 117])
+check("넣은 릴레이는 처리완료 · 디스크 큐, 웹 「대기 중」 표시는 없다",
+      marked == [111, 116] and disk == [("in", 111), ("in", 116)] and states == [])
+check("장부 — 한 통이 릴레이 2건을 소비, 자동만 넣은 것으로 표시",
+      live_turns.entry_ids(la.injected()[0]) == [111, 116] and la.injected()[0]["auto_only"] is True and la.auto_injected == 2)
+check("더 꺼낼 것이 없으면 0", w._drain_auto_into_live("A") == 0)
+
+# 상한 — 한 턴에 3통까지로 낮추면 1통만 더 들어가고 나머지는 줄에 남는다
+worker.config["stream_input_auto_max"] = 3
+for i in (118, 119, 120):
+    worker.processed_ids.discard(i)
+    w._dispatcher.enqueue({"id": i, "project": "A", "text": f"[relay from:coo]\n릴레이 {i}"})
+check("상한까지만 넣는다", w._drain_auto_into_live("A") == 1 and la.auto_injected == 3)
+check("넘친 릴레이는 도착순 그대로 줄에 남고, 다시 불러도 넣지 않는다",
+      [it.msg["id"] for it in w._dispatcher._pending if it.msg["id"] in (119, 120)] == [119, 120]
+      and w._drain_auto_into_live("A") == 0 and w._auto_inject_candidate({"id": 121, "project": "A", "text": "[relay from:coo]\n글"}) is False)
+worker.config.pop("stream_input_auto_max")
+
+# 대체 키 — 대기열을 먼저 거치므로 같은 키의 옛 릴레이는 빠지고 새것만 들어간다
+w._dispatcher._pending.clear()
+for i in (122, 123):
+    worker.processed_ids.discard(i)
+w._dispatcher.enqueue({"id": 122, "project": "A", "text": "[relay from:coo]\nA 가 맡아", "metadata": {"supersede": "who"}})
+w._dispatcher.enqueue({"id": 123, "project": "A", "text": "[relay from:coo]\nA 말고 B", "metadata": {"supersede": "who"}})
+n_before = len(pa.lines(10))
+check("같은 키의 옛 릴레이는 빼고 새것만 넣는다", w._drain_auto_into_live("A") == 1)
+line = pa.lines(n_before + 1)[-1]["message"]["content"]
+check("들어간 글은 새 릴레이", "A 말고 B" in line and "A 가 맡아" not in line)
+
+# 좀비(이미 처리한 메시지가 폴에 다시 잡힘)는 넣지 않고 줄에 둔다 · 못 읽혀 되돌아온 것은 넣는다
+w._dispatcher._pending.clear()
+worker.processed_ids.update([124, 125])
+w._dispatcher.enqueue({"id": 124, "project": "A", "text": "[relay from:coo]\n좀비"})
+w._dispatcher.enqueue({"id": 125, "project": "A", "text": "[relay from:coo]\n되돌아온 것", "_live_requeue": True})
+check("좀비는 줄에 남고 되돌아온 것만 넣는다",
+      w._drain_auto_into_live("A") == 1 and [it.msg["id"] for it in w._dispatcher._pending] == [124])
+
+# 사람이 끼어든 턴 · 사람이 시킨 턴에는 넣지 않는다
+w._dispatcher._pending.clear()
+la.inject("사람 글", [{"id": 126, "project": "A", "text": "사람 글"}])
+worker.processed_ids.discard(127)
+w._dispatcher.enqueue({"id": 127, "project": "A", "text": "[relay from:coo]\n늦게 온 릴레이"})
+check("실행 중에 사람 글이 들어온 턴에는 넣지 않는다(그 답이 늦어진다)",
+      w._drain_auto_into_live("A") == 0 and [it.msg["id"] for it in w._dispatcher._pending] == [127])
+live_turns.unregister("A", la)
+la.abort()
+ph = FakeProc()
+lh = live_turns.LiveTurn("A", ph)
+lh.first("사람이 시킨 일")
+live_turns.register("A", lh)
+check("사람이 시킨 턴에는 넣지 않는다",
+      w._auto_inject_candidate({"id": 127, "project": "A", "text": "[relay from:coo]\n글"}) is False
+      and w._drain_auto_into_live("A") == 0 and [it.msg["id"] for it in w._dispatcher._pending] == [127])
+live_turns.unregister("A", lh)
+lh.abort()
+
+# 넣으려는 순간 턴이 닫힌 경우 — 줄 앞으로 되돌리고 디스크 기록은 거둔다
+class ClosingAuto:
+    accepting = True
+    auto_injected = 0
+    def auto_room(self, limit, window):
+        return limit
+    def inject(self, *a, **k):
+        return None
+live_turns.register("A", ClosingAuto())
+marked.clear(); disk.clear()
+check("넣기 직전에 닫히면 0, 릴레이는 줄에 그대로",
+      w._drain_auto_into_live("A") == 0 and [it.msg["id"] for it in w._dispatcher._pending] == [127]
+      and disk == [("in", 127), ("out", 127)] and marked == [])
+live_turns.unregister("A", live_turns.get("A"))
+w._dispatcher._pending.clear()
+
+print("\n[워커 — 턴 뒤: 넣은 릴레이의 reply_to 와 턴 종류 전달]")
+seen_kw = []
+auto_read = {"uuid": "d", "text": "…", "auto_only": True, "read": True,
+             "msgs": [{"id": 132, "project": "A", "text": "[relay from:coo]\n넣은 릴레이"}]}
+
+
+def fake_auto_claude(prompt, project, segments_out=None, live_out=None, **kw):
+    seen_kw.append(kw)
+    if live_out is not None:
+        live_out[:] = [auto_read]
+    return ("릴레이를 처리했습니다", None, [], False)
+
+
+worker.run_claude = fake_auto_claude
+for i in (131, 132, 133, 134):
+    worker.processed_ids.discard(i)
+worker.processed_ids.add(132)
+calls.clear()
+w.process_message({"id": 131, "project": "A", "text": "[heartbeat] 점검"})
+replies = [b for (m, path, b) in calls if path == "/api/bot/reply" and b.get("is_final") and b.get("text")]
+check("하트비트 턴에 넣은 릴레이는 reply_to 맨 앞(조용한 하트비트로 접히지 않게)", replies and replies[0]["reply_to"] == [132, 131])
+check("자동 메시지로 시작한 턴이라고 러너에 알린다", seen_kw[-1].get("live_base_auto") is True)
+calls.clear()
+worker.processed_ids.discard(132); worker.processed_ids.add(132)
+w.process_message({"id": 133, "project": "A", "text": "[relay from:coo]\n턴을 시작시킨 릴레이"})
+replies = [b for (m, path, b) in calls if path == "/api/bot/reply" and b.get("is_final") and b.get("text")]
+check("릴레이 턴에 넣은 릴레이는 뒤에 붙는다", replies and replies[0]["reply_to"] == [133, 132])
+calls.clear()
+auto_read["read"] = False   # 이번에는 못 읽힌 것으로
+w.process_message({"id": 134, "project": "A", "text": "사람이 시킨 일"})
+check("사람이 시킨 턴은 자동 턴이 아니라고 알린다", seen_kw[-1].get("live_base_auto") is False)
+pend = [it.msg for it in w._dispatcher._pending]
+check("못 읽힌 릴레이는 대기열로 돌아가 자기 턴으로 돈다", [m["id"] for m in pend] == [132] and pend[0].get("_live_requeue") is True)
+
+
+# ── ⑤ 코드 리뷰(2026-12-01) 지적 사항 ─────────────────────────────────
+print("\n[리뷰 반영 — 턴 시작 글 판정 · 설정]")
+from daemon.dispatch import is_live_base, merge_messages as _mm  # noqa: E402
+
+check("우리 쪽 릴레이 · 자료 수신 · 하트비트로 시작한 턴에는 넣는다",
+      all(is_live_base({"id": 1, "text": t}) for t in ("[relay from:coo]\n글", "[자료수신 K1]\n메일", "[heartbeat] 점검")))
+check("사람 글 · 외부 relay · stall-check · 매니저 · 작업대 실무자 글로 시작한 턴에는 넣지 않는다",
+      not any(is_live_base({"id": 2, "text": t}) for t in (
+          "사람 글", "[외부 relay @x · ask]\n글", "[stall-check]\n글", "[매니저] 글", "[relay from:axl branch:766]\n[작업대 대화] 실무자 글")))
+_b_in = _mm([{"id": 201, "project": "A", "text": "[relay from:coo]\n하나"}, {"id": 202, "project": "A", "text": "[자료수신 K]\n둘"}])
+_b_ext = _mm([{"id": 203, "project": "A", "text": "[relay from:coo]\n하나"}, {"id": 204, "project": "A", "text": "[외부 relay @x · ask]\n밖"}])
+check("묶음 턴은 모든 칸이 우리 쪽 릴레이 · 자료 수신일 때만", is_live_base(_b_in) is True and is_live_base(_b_ext) is False)
+check("자동 메시지 묶기를 끈 설치에서는 꺼진다",
+      live_turns.auto_enabled({"stream_input": True, "stream_input_auto": True, "merge_auto_messages": False}) is False)
+
+print("\n[리뷰 반영 — 되돌려 놓을 때 대체 방향]")
+sup_log = []
+d3 = TurnDispatcher(4, 1, run_turn=lambda m: None, submit=lambda f, *a: None,
+                    on_superseded=lambda old, new: sup_log.append((old["id"], new["id"])))
+r_old = {"id": 211, "project": "S", "text": "[relay from:coo]\nA 가 맡아", "metadata": {"supersede": "who"}}
+r_new = {"id": 212, "project": "S", "text": "[relay from:coo]\nA 말고 B", "metadata": {"supersede": "who"}}
+d3.enqueue(r_old)
+took = d3.take_waiting_auto("S")           # 넣으려고 꺼냈다
+d3.enqueue(r_new)                          # 그 사이에 같은 키의 새 릴레이가 왔다
+d3.enqueue(took[0], front=True)            # 못 넣어 되돌린다
+check("되돌린 옛 릴레이가 새 릴레이를 지우지 않는다 — 옛 것이 대체된 것으로 닫힌다",
+      [it.msg["id"] for it in d3._pending] == [212] and sup_log == [(211, 212)] and d3.stats()["superseded"] == 1)
+d3.enqueue({"id": 213, "project": "S", "text": "[relay from:coo]\n키 없는 글"}, front=True)
+check("키가 없거나 줄에 같은 키가 없으면 그대로 앞줄에 선다",
+      [it.msg["id"] for it in sorted(d3._pending, key=lambda x: x.seq)] == [213, 212] and sup_log == [(211, 212)])
+marked.clear(); disk.clear()
+w._on_superseded({"id": 214, "_live_requeue": True}, {"id": 215})
+w._on_superseded({"id": 216}, {"id": 217})
+check("대체로 닫힌 「못 읽혀 되돌아온 것」은 디스크 기록도 거둔다(보통 것은 기록이 없다)",
+      marked == [214, 216] and disk == [("out", 214)])
+
+print("\n[리뷰 반영 — 줄 선 사람 · 좀비 · 실패 때 되돌리기]")
+for k in ("stream_input_auto_max", "stream_input_auto_window_min"):
+    worker.config.pop(k, None)
+worker.config["stream_input_auto"] = True
+w._dispatcher._pending.clear()
+pr = FakeProc()
+lr = live_turns.LiveTurn("R", pr)
+lr.base_auto = True
+lr.first("[relay from:x]\n이 턴을 시작시킨 릴레이")
+live_turns.register("R", lr)
+for i in range(221, 232):
+    worker.processed_ids.discard(i)
+w._dispatcher.enqueue({"id": 221, "project": "R", "text": "[relay from:coo]\n릴레이"})
+w._dispatcher.enqueue({"id": 222, "project": "R", "text": "줄 선 사람 글"})
+check("줄 선 사람 메시지가 있으면 넣지 않는다(그 사람의 턴이 늦어진다)",
+      w._drain_auto_into_live("R") == 0 and sorted(it.msg["id"] for it in w._dispatcher._pending) == [221, 222])
+w._dispatcher._pending.clear()
+
+worker.config["stream_input_auto_max"] = 1
+worker.processed_ids.add(223)
+w._dispatcher.enqueue({"id": 223, "project": "R", "text": "[relay from:coo]\n좀비"})
+w._dispatcher.enqueue({"id": 224, "project": "R", "text": "[relay from:coo]\n새 릴레이"})
+check("좀비는 자리(상한 1)를 차지하지 않고, 뒤에 온 새 릴레이가 들어간다",
+      w._drain_auto_into_live("R") == 1 and [it.msg["id"] for it in w._dispatcher._pending] == [223]
+      and live_turns.entry_ids(lr.injected()[-1]) == [224])
+worker.config.pop("stream_input_auto_max")
+w._dispatcher._pending.clear()
+
+# 사람 글에 태울 때도 좀비는 태우지 않는다
+worker.processed_ids.add(225)
+w._dispatcher.enqueue({"id": 225, "project": "R", "text": "[relay from:coo]\n좀비"})
+w._dispatcher.enqueue({"id": 226, "project": "R", "text": "[relay from:coo]\n같이 탈 릴레이"})
+check("사람 글에 태울 때도 좀비는 줄에 남는다",
+      w._inject({"id": 227, "project": "R", "text": "사람 글"}) is True
+      and [it.msg["id"] for it in w._dispatcher._pending] == [225] and live_turns.entry_ids(lr.injected()[-1]) == [227, 226])
+live_turns.unregister("R", lr)
+lr.abort()
+w._dispatcher._pending.clear()
+
+# 넣기 전 단계(디스크 기록)가 터져도 꺼낸 릴레이는 줄로 돌아온다 · 못 읽혀 되돌아온 것의 디스크 기록은 지우지 않는다
+class OpenAuto:
+    accepting = True
+    auto_injected = 0
+    def auto_room(self, limit, window):
+        return limit
+    def inject(self, *a, **k):
+        return "uid"
+live_turns.register("R", OpenAuto())
+w._dispatcher.enqueue({"id": 228, "project": "R", "text": "[relay from:coo]\n보통 릴레이"})
+w._dispatcher.enqueue({"id": 229, "project": "R", "text": "[relay from:coo]\n되돌아온 것", "_live_requeue": True})
+
+
+def boom_enqueue(m):
+    disk.append(("in", m.get("id")))
+    if m.get("id") == 229:
+        raise OSError("disk full")
+
+
+def boom_dequeue(i):
+    if i == 228:
+        raise OSError("disk full")
+    disk.append(("out", i))
+
+
+_eq, _dq = worker.enqueue_message, worker.dequeue_message
+worker.enqueue_message, worker.dequeue_message = boom_enqueue, boom_dequeue
+marked.clear(); disk.clear()
+w._drain_auto_safe("R")   # 예외는 삼키고 로그만
+check("디스크 기록 · 거두기가 터져도 꺼낸 릴레이는 전부 도착순으로 줄에 돌아온다",
+      [it.msg["id"] for it in sorted(w._dispatcher._pending, key=lambda x: x.seq)] == [228, 229] and marked == [])
+check("못 읽혀 되돌아온 것(229)의 디스크 기록은 거두지 않는다", ("out", 229) not in disk)
+worker.enqueue_message, worker.dequeue_message = _eq, _dq
+live_turns.unregister("R", live_turns.get("R"))
+w._dispatcher._pending.clear()
 
 print("\n" + ("ALL PASS" if not FAILS else f"FAILED {len(FAILS)}: " + "; ".join(FAILS)))
 sys.exit(1 if FAILS else 0)

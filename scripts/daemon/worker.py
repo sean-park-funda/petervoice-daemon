@@ -29,7 +29,8 @@ from daemon.claude_runner import run_claude, run_codex, run_gemini, rewrite_for_
 from daemon import codex_seats
 from daemon.queue import enqueue_message, dequeue_message
 from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DEFAULT, BOOT_AUTO_LANES_DEFAULT,
-                             BOOT_GRACE_UPTIME_SEC_DEFAULT, is_automatic, merge_messages)
+                             BOOT_GRACE_UPTIME_SEC_DEFAULT, body_text, is_automatic, is_live_auto, is_live_base,
+                             merge_messages)
 from daemon import live_turns
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
@@ -128,6 +129,9 @@ class Worker(threading.Thread):
         old_id = old_msg.get("id")
         processed_ids.add(old_id)
         mark_message_processed(old_id)
+        # 실행 중인 턴에 넣었다가 못 읽혀 되돌아온 것(_live_requeue)이 대체되면 디스크 큐 기록만 남는다 — 재시작 때 되살아나지 않게 거둔다
+        if old_msg.get("_live_requeue"):
+            dequeue_message(old_id)
         logger.info(f"[{self.bot_name}] msg #{old_id} superseded by #{new_msg.get('id')} — marked processed, not run")
 
     def poll(self) -> list | None:
@@ -523,7 +527,8 @@ class Worker(threading.Thread):
             # 한 턴에 시각이 다른 발화가 여러 개 나올 수 있다(백그라운드 작업 완료로 턴 재개).
             # 각 발화를 따로 받아 개별 메시지로 보내면 각자의 타임스탬프가 찍힌다.
             response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments,
-                                                              live_out=_live_out)
+                                                              live_out=_live_out,
+                                                              live_base_auto=is_live_base(msg) and not is_timeout_followup)
 
         # 실행 중에 넣은 메시지 정리 — 읽힌 것은 이 턴이 소비했다(답의 reply_to 에 넣고 디스크 큐에서 뺀다).
         _live_read = [e for e in _live_out if e.get("read")]
@@ -559,6 +564,9 @@ class Worker(threading.Thread):
                             for i in [m.get("id")] if i in _extra]
             if is_automatic(msg) and _human_first:
                 turn_ids = _human_first + turn_ids + [i for i in _extra if i not in _human_first]
+            elif body_text(msg).startswith("[heartbeat]"):
+                # 하트비트 턴에 릴레이가 들어와 읽혔으면 릴레이를 맨 앞에 — 그 일을 한 답이 「할 일 없음」으로 접혀 숨지 않게
+                turn_ids = _extra + turn_ids
             else:
                 turn_ids = turn_ids + _extra
 
@@ -644,6 +652,10 @@ class Worker(threading.Thread):
             self._inject_lane.submit(self._inject_or_enqueue, msg)
             return
         self._dispatcher.enqueue(msg)
+        # 릴레이 · 알림도 그 담당이 자동 턴을 돌고 있으면 그 턴에 넣는다(config stream_input_auto). 대기열을 먼저 거쳐
+        # 대체 키(supersede) · 도착순이 그대로 적용되고, 창구가 줄 선 것을 도착순으로 꺼내 넣는다.
+        if self._auto_inject_candidate(msg):
+            self._inject_lane.submit(self._drain_auto_safe, msg.get("project", "general") or "general")
 
     # ── 실행 중 전달 (2026-11-30 · 계획서 peter-voice docs/plans/2026-11-30-mid-turn-messages.md) ──
     def _inject_candidate(self, msg: dict) -> bool:
@@ -693,7 +705,9 @@ class Worker(threading.Thread):
             return False
         body = _with_file_lines(with_sender(m, _with_reply_context(m, text)), paths)
         # 같은 담당에 줄 서 있던 릴레이 · 알림은 같이 태운다 — 사람 글과 섞어서 보게 (하트비트는 줄에 남는다)
-        riders = self._dispatcher.take_waiting_auto(project)
+        # 이미 처리한 메시지가 폴에 다시 잡힌 것(좀비)은 태우지 않는다 — 줄에 남아 평소 경로가 처리완료를 다시 적는다
+        riders = self._dispatcher.take_waiting_auto(
+            project, accept=lambda m: bool(m.get("_live_requeue")) or m.get("id") not in processed_ids)
         uid = None
         try:
             rider_text = ""
@@ -706,11 +720,7 @@ class Worker(threading.Thread):
             uid = live.inject(live_turns.mid_turn_text(body, rider_text), [msg] + riders, ephemeral=ephemeral)
         finally:
             if not uid:
-                # 못 넣었다(턴이 막 끝났거나 예외) — 꺼냈던 릴레이를 제자리(앞줄)로 되돌리고 디스크 기록을 거둔다
-                for one in [msg] + riders:
-                    dequeue_message(one.get("id"))
-                for r in riders:
-                    self._dispatcher.enqueue(r, front=True)
+                self._undo_live_inject(riders, also_dequeue=[msg])
                 if ephemeral:
                     cleanup_downloads(ephemeral)
         if not uid:
@@ -727,6 +737,82 @@ class Worker(threading.Thread):
                     + (f" (+{len(riders)} waiting auto: {','.join('#' + str(r.get('id')) for r in riders)})" if riders else "")
                     + f", text={text[:80]}")
         return True
+
+    # ── 자동 메시지를 실행 중인 턴에 넣기 (2026-12-01 · config stream_input_auto) ──
+    def _auto_inject_candidate(self, msg: dict) -> bool:
+        """값싼 판정(폴링 스레드) — 켜져 있고, 넣을 수 있는 종류이고, 그 담당의 턴에 자리가 있는가."""
+        if not live_turns.auto_enabled(config, g.IS_WINDOWS) or msg.get("_is_timeout_followup"):
+            return False
+        if not is_live_auto(msg):
+            return False
+        return live_turns.auto_room(msg.get("project", "general") or "general", config) > 0
+
+    def _drain_auto_safe(self, project: str):
+        try:
+            self._drain_auto_into_live(project)
+        except Exception as e:  # noqa: BLE001 — 창구가 실패해도 메시지는 대기열에 있다(평소처럼 다음 턴)
+            logger.error(f"[{self.bot_name}] mid-turn auto inject failed for {project}: {e}", exc_info=True)
+
+    def _undo_live_inject(self, riders: list, also_dequeue: list | None = None):
+        """실행 중인 턴에 못 넣었다(턴이 막 끝났거나 예외) — 꺼냈던 릴레이를 줄 앞에 되돌리는 것이 먼저다(잃지 않게).
+        디스크 기록은 그 다음에 하나씩 거둔다(하나가 실패해도 나머지는 계속). 못 읽혀 되돌아왔던 것(_live_requeue)의 기록은
+        둔다 — 서버에는 이미 처리완료라 그 기록이 유일한 복구 근거다(그 메시지의 턴이 끝날 때 process_message 가 뺀다)."""
+        for r in riders:
+            try:
+                self._dispatcher.enqueue(r, front=True)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[{self.bot_name}] could not put msg #{r.get('id')} back in the queue: {e}", exc_info=True)
+        for one in list(also_dequeue or []) + [r for r in riders if not r.get("_live_requeue")]:
+            try:
+                dequeue_message(one.get("id"))
+            except Exception as e:  # noqa: BLE001 — 기록이 남아도 그 메시지의 턴이 끝날 때 다시 뺀다
+                logger.warning(f"[{self.bot_name}] could not clear the disk record of msg #{one.get('id')}: {e}")
+
+    def _drain_auto_into_live(self, project: str) -> int:
+        """그 담당에 줄 선 릴레이 · 알림을 도착순으로 꺼내 실행 중인 자동 턴에 한 통으로 넣는다. 넣은 통 수를 돌려준다.
+
+        넣지 않는 경우(→ 대기열에 그대로, 평소처럼 다음 턴): 사람이 시킨 턴이거나 실행 중에 사람 글이 들어온 턴(그 답이
+        릴레이 일만큼 늦어진다) · 줄 선 사람 메시지가 있을 때(그 사람의 턴이 늦어진다) · 상한(통 수 · 시간 창)을 넘은 턴 · 종료 중."""
+        live = live_turns.get(project)
+        if live is None or shutdown_event.is_set():
+            return 0
+        if self._dispatcher.waiting_human(project):
+            return 0
+        limit, window = live_turns.auto_limits(config)
+        room = live.auto_room(limit, window)
+        if room <= 0:
+            return 0
+
+        def _fresh(m: dict) -> bool:
+            # 이미 처리한 메시지가 폴에 다시 잡힌 것(좀비)은 꺼내지 않는다 — 줄에 남아 평소 경로가 처리완료를 다시 적는다.
+            # 넣었다가 못 읽혀 되돌아온 것(_live_requeue)은 돈 적이 없으므로 넣는다.
+            return is_live_auto(m) and (bool(m.get("_live_requeue")) or m.get("id") not in processed_ids)
+
+        uid = None
+        riders: list = []
+        try:
+            riders = self._dispatcher.take_waiting_auto(project, limit=room, accept=_fresh)
+            if not riders:
+                return 0
+            body = merge_messages(riders)["text"] if len(riders) > 1 else (riders[0].get("text") or "").strip()
+            for one in riders:   # 디스크 큐에 먼저 적는다(재시작 복구용 · 턴이 끝나면 뺀다) — _inject 와 같은 순서
+                enqueue_message(one)
+            uid = live.inject(live_turns.auto_mid_turn_text(body), riders, auto_only=True)
+        finally:
+            if not uid and riders:
+                self._undo_live_inject(riders)
+        if not uid:
+            return 0
+        ids = [r.get("id") for r in riders]
+        processed_ids.update(ids)
+
+        def _mark():
+            for i in ids:
+                mark_message_processed(i)
+        threading.Thread(target=_mark, daemon=True, name="live-mark").start()
+        logger.info(f"[{self.bot_name}] auto msg {','.join('#' + str(i) for i in ids)}: delivered into the running turn of "
+                    f"{project} ({live.auto_injected}/{limit} this turn)")
+        return len(riders)
 
     def queue_stats(self) -> dict:
         return self._dispatcher.stats()

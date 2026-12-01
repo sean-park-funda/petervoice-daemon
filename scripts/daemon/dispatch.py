@@ -70,6 +70,10 @@ WORKBENCH_HUMAN = re.compile(r"^\[relay from:[^\]\n]*\]\s*\[작업대 대화\] "
 # 한 턴에 묶을 수 있는 자동 메시지 — 릴레이·알림만 (하트비트·매니저 제외, 위 모듈 설명 참조)
 MERGE_PREFIXES = ("[relay from:", "[외부 relay", "[자료수신", "[stall-check")
 MERGE_MAX_DEFAULT = 10
+# 사람 글 없이도 실행 중인 턴에 넣는 자동 메시지 (2026-12-01 · config stream_input_auto) — 우리 쪽 담당의 릴레이와 자료 수신 알림만.
+# 다른 유저의 에이전트가 보낸 글(`[외부 relay`)은 돌고 있는 일에 끼워 넣지 않고 자기 턴으로 받는다. `[stall-check` 는 멈춘 일을
+# 깨우는 글이라 도는 턴에는 뜻이 없다.
+LIVE_AUTO_PREFIXES = ("[relay from:", "[자료수신")
 MERGE_MAX_CHARS = 60_000   # 묶음 본문 상한 — 넘치면 나머지는 다음 턴
 _KST = timezone(timedelta(hours=9))
 
@@ -155,6 +159,24 @@ def is_mergeable(msg: dict) -> bool:
     if msg.get("files") or msg.get("reply_to") or msg.get("encrypted"):
         return False
     return True
+
+
+def is_live_auto(msg: dict) -> bool:
+    """사람 글 없이도 실행 중인 턴에 넣을 수 있는 자동 메시지인가."""
+    return (is_automatic(msg) and not is_bundle(msg) and is_mergeable(msg)
+            and body_text(msg).startswith(LIVE_AUTO_PREFIXES))
+
+
+def is_live_base(msg: dict) -> bool:
+    """이 글로 시작한 턴에 자동 메시지를 넣어도 되는가 — 우리 쪽 릴레이 · 자료 수신(묶음이면 모든 칸이 그것) · 하트비트로 시작한 턴만.
+    사람이 시킨 턴(답은 턴이 끝나야 나가므로 그 사람의 답이 늦어진다), 다른 유저의 에이전트 글(`[외부 relay`)로 시작한 턴,
+    멈춤 확인(`[stall-check`) · 매니저 턴에는 넣지 않는다."""
+    if not is_automatic(msg):
+        return False
+    if is_bundle(msg):
+        heads = bundle_part_heads(msg)
+        return bool(heads) and all(h.startswith(LIVE_AUTO_PREFIXES) for h in heads)
+    return body_text(msg).startswith(LIVE_AUTO_PREFIXES + ("[heartbeat]",))
 
 
 def supersede_key(msg: dict) -> str | None:
@@ -300,8 +322,16 @@ class TurnDispatcher:
                      prio=auto and is_priority_auto(msg, self._prio_patterns))
         key = supersede_key(msg) if item.auto else None
         dropped: list[_Item] = []
+        newer: _Item | None = None
         with self._cv:
-            if key:
+            if key and front:
+                # 되돌려 놓는 메시지는 지금 줄에 있는 같은 키 메시지보다 먼저 온 것이다 — 줄의 것을 빼면 대체가 거꾸로 된다
+                # (옛 글이 새 글을 지운다). 같은 키가 줄에 있으면 되돌리는 쪽을 대체된 것으로 닫고 줄에 넣지 않는다.
+                newer = next((it for it in self._pending
+                              if it.project == project and it.auto and supersede_key(it.msg) == key), None)
+                if newer is not None:
+                    self._superseded += 1
+            elif key:
                 # 같은 담당 대기열의 같은 키 옛 메시지는 빼낸다 (이미 도는 턴은 못 막는다)
                 for it in list(self._pending):
                     if it.project == project and it.auto and supersede_key(it.msg) == key:
@@ -311,8 +341,20 @@ class TurnDispatcher:
                 # 급한 옛 메시지를 대체한 새 메시지는 급한 등급을 물려받는다 (같은 방의 바로잡는 글이 줄 맨 뒤로 가지 않게)
                 if any(it.prio for it in dropped):
                     item.prio = True
-            self._pending.append(item)
-            self._cv.notify()
+            if newer is None:
+                self._pending.append(item)
+                self._cv.notify()
+        if newer is not None:
+            if self._log:
+                self._log.info(f"[queue] msg #{msg.get('id')} → {project} not put back: superseded by "
+                               f"#{newer.msg.get('id')} (key {key}) while it was out of the queue")
+            if self._on_superseded:
+                try:
+                    self._on_superseded(msg, newer.msg)
+                except Exception as e:  # 콜백 실패가 대기열을 멈추면 안 된다
+                    if self._log:
+                        self._log.error(f"[queue] on_superseded failed for #{msg.get('id')}: {e}")
+            return
         for it in dropped:
             if self._log:
                 self._log.info(f"[queue] msg #{it.msg.get('id')} → {project} dropped: superseded by "
@@ -330,9 +372,11 @@ class TurnDispatcher:
         with self._cv:
             return any(it.project == project and not it.auto for it in self._pending)
 
-    def take_waiting_auto(self, project: str, limit: int | None = None, max_chars: int = MERGE_MAX_CHARS) -> list[dict]:
+    def take_waiting_auto(self, project: str, limit: int | None = None, max_chars: int = MERGE_MAX_CHARS,
+                          accept=None) -> list[dict]:
         """그 담당에 줄 선 「묶을 수 있는 자동 메시지」를 대기열에서 꺼낸다 — 사람 메시지를 실행 중인 턴에 넣을 때 같이 태운다.
-        꺼낸 메시지는 호출자가 책임진다(못 넣었으면 enqueue 로 되돌린다). 하트비트 · 첨부 있는 것 등은 그대로 줄에 남는다."""
+        꺼낸 메시지는 호출자가 책임진다(못 넣었으면 enqueue 로 되돌린다). 하트비트 · 첨부 있는 것 등은 그대로 줄에 남는다.
+        accept(msg) 를 주면 그것도 통과한 것만 꺼낸다(자동 메시지만 넣을 때 — is_live_auto)."""
         limit = self.merge_max if limit is None else limit
         out, size = [], 0
         with self._cv:
@@ -342,6 +386,8 @@ class TurnDispatcher:
                 if len(out) >= limit:
                     break
                 if it.project != project or not it.auto or not is_mergeable(it.msg) or is_bundle(it.msg):
+                    continue
+                if accept is not None and not accept(it.msg):
                     continue
                 n = len(body_text(it.msg))
                 if out and size + n > max_chars:

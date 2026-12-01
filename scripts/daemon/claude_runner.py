@@ -281,15 +281,17 @@ def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api
 _live_tl = threading.local()
 
 
-def run_claude(prompt: str, project: str, *args, live_out: list | None = None, **kwargs):
+def run_claude(prompt: str, project: str, *args, live_out: list | None = None, live_base_auto: bool = False, **kwargs):
     """Claude CLI 한 턴. live_out(리스트)을 넘기면 config `stream_input` 이 켜진 데몬에서 스트리밍 입력으로 띄워
     실행 중에 메시지를 더 받을 수 있고(daemon/live_turns.py), 끝나면 live_out 에 「실행 중에 넣은 메시지」 항목들이
-    담긴다(항목의 read 가 False 면 에이전트가 못 읽은 것 — 호출자가 평소 대기열로 돌려보낸다)."""
+    담긴다(항목의 read 가 False 면 에이전트가 못 읽은 것 — 호출자가 평소 대기열로 돌려보낸다).
+    live_base_auto = 이 턴을 시작시킨 글이 자동 메시지(릴레이 · 하트비트)인가 — 그런 턴에만 자동 메시지를 실행 중에 넣는다."""
     ctx = getattr(_live_tl, "ctx", None)
     if ctx is not None and ctx["project"] == project:
         return _run_claude(prompt, project, *args, **kwargs)   # 재시도(재귀) — 정리는 맨 바깥 호출이 한다
     prev_ctx = ctx
-    ctx = _live_tl.ctx = {"project": project, "stream": live_out is not None, "live": None, "read": []}
+    ctx = _live_tl.ctx = {"project": project, "stream": live_out is not None, "live": None, "read": [],
+                          "base_auto": bool(live_base_auto)}
     try:
         return _run_claude(prompt, project, *args, **kwargs)
     finally:
@@ -557,9 +559,18 @@ def _run_claude(
                 _live_ctx["read"] += [e for e in _prev_live.injected() if e["read"]]
                 live_turns.unregister(project, _prev_live)
             _live = live_turns.LiveTurn(project, proc, logger)
+            _live.base_auto = bool(_live_ctx.get("base_auto"))
+            if _prev_live is not None:
+                # 재시도 — 턴은 하나다. 시작 시각과 「이미 읽힌 것」의 집계를 물려받는다(못 읽힌 것은 아래에서 다시 넣으며 센다).
+                # 읽힌 것은 앞선 모든 시도의 누적(_live_ctx["read"])으로 센다 — 바로 앞 시도만 보면 재시도 2회째부터 상한이 풀린다
+                _live.started = _prev_live.started
+                _done = list(_live_ctx["read"])
+                _live.auto_injected = sum(len(e["msgs"]) for e in _done if e.get("auto_only"))
+                _live.human_injected = any(not e.get("auto_only") for e in _done)
             _live.first(prompt)
             for _e in _carry:
-                _live.inject(_e["text"], _e["msgs"], carried=True, ephemeral=_e.get("ephemeral"))
+                _live.inject(_e["text"], _e["msgs"], carried=True, ephemeral=_e.get("ephemeral"),
+                             auto_only=bool(_e.get("auto_only")))
             _live_ctx["live"] = _live
             live_turns.register(project, _live)
             if _carry:
