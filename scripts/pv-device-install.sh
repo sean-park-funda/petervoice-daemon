@@ -153,7 +153,15 @@ CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
 NPM_BIN="$( (npm config get prefix 2>/dev/null || echo /opt/homebrew) )/bin"
 # ~/.local/bin: agent-browser 같은 계정 전용 도구가 놓이는 곳 — 있으면 넣는다(없는 맥의 PATH 는 그대로)
 LOCAL_BIN=""; [[ -d "$HOME/.local/bin" ]] && LOCAL_BIN="$HOME/.local/bin"
-LAUNCHD_PATH="$(printf '%s\n' ${CLAUDE_BIN:+"$(dirname "$CLAUDE_BIN")"} ${LOCAL_BIN:+"$LOCAL_BIN"} "$NPM_BIN" /opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin | awk '!seen[$0]++' | paste -sd: -)"
+# 화면 로그인이 없는 계정: 옛 방식 `launchctl load` 는 그 세션에서 죽고(rc 134) gui/<uid> 영역도 없다 — 프로젝트 스크립트와
+# 에이전트가 습관대로 쓰는 명령을 user/<uid> 로 바꿔 주는 보조 파일을 PATH 앞(~/.local/bin/launchctl)에 둔다.
+if [[ "$NO_GUI_LOGIN" == "1" ]]; then
+  mkdir -p "$HOME/.local/bin"; LOCAL_BIN="$HOME/.local/bin"
+  install -m 755 "$(cd "$(dirname "$0")" && pwd)/pv-launchctl-shim.py" "$LOCAL_BIN/launchctl" || die "launchctl 보조 파일을 놓지 못했습니다"
+fi
+# 화면 로그인이 없는 계정은 ~/.local/bin 을 맨 앞에 — 보조 파일(launchctl)과 계정 전용 감싸개가 공용 Homebrew 것보다 먼저 잡히게.
+LOCAL_FIRST=""; [[ "$NO_GUI_LOGIN" == "1" ]] && LOCAL_FIRST="$LOCAL_BIN"
+LAUNCHD_PATH="$(printf '%s\n' ${LOCAL_FIRST:+"$LOCAL_FIRST"} ${CLAUDE_BIN:+"$(dirname "$CLAUDE_BIN")"} ${LOCAL_BIN:+"$LOCAL_BIN"} "$NPM_BIN" /opt/homebrew/bin /usr/local/bin /usr/bin /bin /usr/sbin /sbin | awk '!seen[$0]++' | paste -sd: -)"
 # 기본은 낮은 우선순위(맥 주인의 작업을 방해하지 않게). --full-speed 는 이 줄들을 빼 평소 우선순위로 돈다 —
 # 무거운 작업(영상 · 이미지 처리)을 맡는 기기용. ProcessType=Background 는 데몬의 자식까지 CPU · 디스크가 묶인다(rsync 실측 11배).
 if [[ "$FULL_SPEED" == "1" ]]; then PRIORITY_KEYS=""
