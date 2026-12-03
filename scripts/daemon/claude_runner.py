@@ -42,7 +42,7 @@ from daemon.supabase import (
 from daemon.sessions import (
     get_session_id, update_session, update_session_by_key,
     reset_session, session_key,
-    save_session_context, _save_session_summary, _build_session_context_prompt,
+    save_session_context, _save_session_summary, _build_session_context_prompt, save_lost_session_memo,
     get_codex_session_id, get_codex_session_ctx, update_codex_session, reset_codex_session,
     get_codex_session_seat,
     get_gemini_session_id, update_gemini_session, reset_gemini_session,
@@ -206,6 +206,15 @@ def _load_wiki_index(project: str) -> str:
         return ""
 
 
+def _new_session_memo(project: str) -> str:
+    """새 세션의 시스템 프롬프트 끝에 붙일 인계 메모(「이전 세션 컨텍스트」). 없으면 ''.
+    붙이는 곳은 둘이고 한 세션에 한 번이다 — 루트 프로젝트는 build_project_prompt, 브랜치는 _run_claude 의 브랜치 길."""
+    memo = _build_session_context_prompt(project)
+    if memo:
+        logger.info(f"Injecting session context for {project} ({len(memo)} chars)")
+    return memo
+
+
 def build_project_prompt(project: str) -> str:
     """Build the full system prompt for a project (extracted for team reuse)."""
     current_task = get_current_task(project)
@@ -249,9 +258,7 @@ def build_project_prompt(project: str) -> str:
     # _run_claude 가 같은 조건으로 한 번 더 붙여 메모가 두 번 들어갔었다(2026-05-14 6e3eafc ~ 2026-12-02).
     session_context = ""
     if not get_session_id(project) and not is_demo:
-        session_context = _build_session_context_prompt(project)
-        if session_context:
-            logger.info(f"Injecting session context for {project} ({len(session_context)} chars)")
+        session_context = _new_session_memo(project)
 
     wiki_index = _load_wiki_index(project)
 
@@ -417,6 +424,13 @@ def _run_claude(
         if not sid:
             context_block = build_branch_context(branch_data)
             prompt = f"{context_block}\n\n---\n\n{prompt}"
+            # 리셋 뒤 새 세션이면 저장된 인계 메모를 루트 프로젝트와 같은 자리(시스템 프롬프트 끝)에 붙인다.
+            # 브랜치 길에는 이 주입이 처음부터 없어(2026-05-09 ~ 12-04) 자동 리셋이 저장한 메모를 읽는 곳이 없었다
+            # (카드 1111 — 8일 실측 저장 397 · 주입 0). 본 세션만: 팀 세션 키의 세션은 이 메모의 주인이 아니다.
+            if session_key_override is None:
+                _memo = _new_session_memo(project)
+                if _memo:
+                    combined = f"{combined}\n\n{_memo}" if combined else _memo
     elif is_kanban and kanban_card:
         # 칸반 카드: 시스템 프롬프트(규칙) + 새 세션이면 카드 정보를 첫 메시지에 prepend
         from daemon.kanban import build_kanban_card_context
@@ -1069,6 +1083,14 @@ def _run_claude(
                                 segments_out=segments_out)
             if "no conversation found" in stderr_output.lower():
                 logger.warning(f"[{bot_name}] Invalid session for {project}, clearing and retrying")
+                # 기록 파일을 잃은 세션은 요약을 시킬 수 없다 — 최근 대화 발췌를 인계 메모로 남기고 넘어간다.
+                # 전에는 이 길만 저장이 없어 새 세션이 빈손으로 열렸다(2026-12-03~04 사주 이사 4건).
+                # 메모를 읽는 세션만: 팀 세션 키의 세션 · 칸반 카드 · 데모는 인계 메모를 받지 않는다(쓰면 본 세션 메모를 덮거나 헛쓰기).
+                if session_key_override is None and not is_kanban and not is_demo:
+                    try:
+                        save_lost_session_memo(project)
+                    except Exception as e:
+                        logger.error(f"[{bot_name}] Lost-session memo failed for {project}: {e}")
                 reset_session(project, key_override=_sid_key)
                 _release_semaphore()
                 if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:

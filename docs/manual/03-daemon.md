@@ -338,6 +338,12 @@ Claude Code 의 `/advisor <모델>` 은 `-p` 에서도 동작하고 값을 `~/.c
   config: `session_max_context_tokens`(0=끔) · `session_summary_max_failures`.
 - **비우기 전 회고(`session_retro`, 2026-10-31)**: 요약 호출 한 번에 「`docs/playbook.md` 에 `## 회고 <날짜> (세션 리셋 전)` 절(잘 된 방법·실패·유저 피드백,
   15줄, 근거 괄호, 대화에 있던 것만) → 인계 요약」을 시킨다. 다음 세션 인계 메모 끝에 플레이북 안내가 붙는다. 끄기 `session_retro.enabled=false`.
+- **인계 메모를 받는 세션(2026-12-04)**: 새 세션의 시스템 프롬프트 끝에 저장된 메모(「이전 세션 컨텍스트」)가 한 번 붙는다 — 루트 프로젝트(`build_project_prompt`)와
+  **브랜치**(`_run_claude` 브랜치 길, 본 세션 키만). 브랜치는 12/04 전까지 주입이 없어 자동 비우기가 저장한 메모를 읽는 곳이 없었다(8일 실측 저장 397 · 주입 0).
+  칸반 카드 · 팀 세션 · 데모는 받지 않는다. 확인: 로그 `Injecting session context for <담당> (N chars)`.
+- **세션 기록 파일을 잃었을 때(`No conversation found`, 2026-12-04)**: 요약을 시킬 세션이 없으므로 최근 대화 발췌(인계 메모와 같은 20건 · 3,000자)를 메모로 남기고
+  새 세션으로 다시 돈다(`sessions.save_lost_session_memo`). 서버에 있던 메모는 지우지 않고 「그 전에 저장돼 있던 인계 메모」로 뒤에 붙인다(4만 자 상한).
+  남길 대화가 없거나 기존 메모를 못 읽으면 아무것도 쓰지 않는다. 생기는 경우: 담당을 다른 맥 · 폴더로 옮겼을 때, CLI 가 오래된 기록 파일을 지웠을 때.
 - **CLI 자동 압축 창**: config `claude_auto_compact_window`(토큰)를 두면 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 로 Claude Code 가 그 근처에서 같은 세션 안에서
   압축한다(기본 모델 창 1M — 실측 24건 전부 96.5만+에서 압축). 기본 미설정, 값은 Sean 결정.
 

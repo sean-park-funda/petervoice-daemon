@@ -132,6 +132,65 @@ def _save_session_summary(project: str, summary: str):
         logger.error(f"Failed to save session summary for {project}")
 
 
+LOST_SESSION_HEAD = "[세션 기록 없음으로 자동 리셋 — 요약 없이 최근 대화 원본]"
+LOST_SESSION_OLDER_MARK = "\n\n## 그 전에 저장돼 있던 인계 메모\n"
+LOST_SESSION_OLDER_NOTE = ("잃은 세션이 시작되기 전에 저장된 것이라 낡았을 수 있습니다. 위 최근 대화와 어긋나면 최근 대화가 맞고, "
+                           "여기 적힌 '원본 기록' 파일도 잃은 세션이 아니라 그 앞 세션의 것입니다.\n\n")
+LOST_SESSION_OLDER_MAX = 40000   # 실측 메모는 5천~3만1천 자(2026-12-04) — 보통은 안 잘린다
+
+
+def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, now: str) -> str:
+    """세션 기록 파일을 잃고(`No conversation found`) 새 세션으로 넘어갈 때의 인계 메모 본문 — 순수 함수.
+    요약을 시킬 세션이 없어 최근 대화 발췌가 전부다. 서버에 남아 있던 메모(잃은 세션이 시작되기 전에 저장된 것)는 버리지 않고
+    뒤에 붙인다 — 발췌보다 오래된 결정은 거기에만 있다(2026-12-04 사주 이사: 12-02 결정이 발췌 20건 밖이었다).
+    앞 메모도 이 길이 만든 것이면(세션을 거듭 잃은 담당) 그 발췌는 지금 발췌가 대신하고 그 안의 「그 전 메모」 층만 물려받는다 —
+    통째로 겹쳐 넣으면 상한에서 잘리는 쪽이 정작 남겨야 할 요약 층이 된다."""
+    mark = LOST_SESSION_OLDER_MARK.strip()
+    # 발췌 안에 표지 줄과 같은 글이 있으면(이 코드를 다루는 대화) 다음에 층을 가를 때 엉뚱한 데서 갈린다 → 표지 모양만 깬다
+    conv = conv.replace(mark, mark.replace("## ", "## (인용) ", 1))
+    memo = (f"{LOST_SESSION_HEAD} (저장 {now})\n"
+            "이전 세션의 기록 파일을 찾지 못해 요약 없이 새 세션으로 넘어왔습니다. 아래 발췌보다 앞선 대화는 이 메모에 없으니 "
+            "필요하면 대화 조회 API 로 거슬러 올라가 확인하세요.\n\n"
+            f"## 최근 대화 {turns}건 (발췌 — 메시지당 앞 {max_chars:,}자까지, 잘린 메시지는 [잘림] 표시)\n{conv}")
+    older = (prev or "").strip()
+    if older.startswith(LOST_SESSION_HEAD):
+        at = older.find(LOST_SESSION_OLDER_MARK)
+        older = older[at + len(LOST_SESSION_OLDER_MARK):] if at >= 0 else ""
+        if older.startswith(LOST_SESSION_OLDER_NOTE):
+            older = older[len(LOST_SESSION_OLDER_NOTE):]
+        older = older.strip()   # 이미 상한을 거친 층이라 다시 자르지 않는다
+    elif len(older) > LOST_SESSION_OLDER_MAX:
+        total = len(older)
+        older = older[:LOST_SESSION_OLDER_MAX] + f"\n…[잘림: 그 전 메모 {total:,}자 중 앞 {LOST_SESSION_OLDER_MAX:,}자만 표시]"
+    if len(older) < 20:
+        return memo
+    return f"{memo}{LOST_SESSION_OLDER_MARK}{LOST_SESSION_OLDER_NOTE}{older}"
+
+
+def save_lost_session_memo(project: str) -> bool:
+    """세션 기록 파일이 없어 새 세션으로 넘어가기 직전에 부른다 — 최근 대화 발췌를 인계 메모로 남긴다.
+    전에는 이 길만 저장 없이 리셋해서 새 세션이 빈손으로(또는 한참 전 메모만 들고) 열렸다.
+    남길 대화가 없거나 서버의 기존 메모를 읽지 못하면 아무것도 쓰지 않는다 — 있던 메모를 지우는 것보다 그대로 두는 편이 낫다."""
+    api_key = config.get("api_key", "")
+    if not api_key:
+        return False
+    turns = config.get("session_recent_turns", 20)
+    max_chars = config.get("session_recent_max_chars", 3000)
+    conv = _fetch_recent_conversation(project, limit=turns, max_chars=max_chars)
+    if not conv:
+        logger.warning(f"Lost-session memo skipped for {project}: no recent conversation")
+        return False
+    import urllib.parse
+    res = api_request(api_key, "GET", f"/api/bot/session-summary?project={urllib.parse.quote(project)}", timeout=5)
+    if res is None:
+        logger.warning(f"Lost-session memo skipped for {project}: could not read the stored memo (kept as is)")
+        return False
+    memo = compose_lost_session_memo(conv, res.get("summary") or "", turns, max_chars,
+                                     datetime.now().strftime("%Y-%m-%d %H:%M"))
+    _save_session_summary(project, memo)
+    return True
+
+
 def _session_transcript_path(session_id: str, config_dir: str | None = None) -> str:
     """Claude Code 세션 원본 대화 파일(<config>/projects/<slug>/<sid>.jsonl) 경로. 못 찾으면 ''."""
     bases = [Path(config_dir).expanduser()] if config_dir else []
