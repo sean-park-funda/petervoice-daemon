@@ -1161,7 +1161,7 @@ def _run_claude(
         if new_session_id:
             # D7: save session by overridden key when team member
             _save_key = session_key_override or session_key(project)
-            update_session_by_key(_save_key, new_session_id, account=account_name)
+            update_session_by_key(_save_key, new_session_id, account=account_name, seat_dir=account_config_dir)
             # 브랜치 세션 ID를 DB에도 동기화
             if is_branch and new_session_id != sid and not session_key_override:
                 from daemon.branches import update_branch_session

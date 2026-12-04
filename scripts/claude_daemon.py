@@ -23,6 +23,7 @@ from daemon.worker import Worker
 from daemon.dispatch import RESUME_NOTICE
 from daemon.health import SessionHealthChecker
 from daemon.autoreset import SessionAutoResetThread
+from daemon.idlecompact import SessionIdleCompactThread
 from daemon.syncers.secrets import SecretsSyncer
 from daemon.syncers.skills import SkillsSyncer
 
@@ -1089,6 +1090,9 @@ def main():
                 interval_hours=auto_reset_config.get("interval_hours", 2),
                 initial_delay_sec=auto_reset_config.get("initial_delay_sec", 300),
             ).start()
+
+        # 쉬다 돌아온 큰 세션을 따뜻한 캐시로 요약해 두기 (config session_idle_compact, 기본 꺼짐 — 설정은 재시작 없이 읽힌다)
+        SessionIdleCompactThread().start()
 
         # Heartbeat thread
         HeartbeatThread().start()

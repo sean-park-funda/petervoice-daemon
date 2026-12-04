@@ -219,10 +219,15 @@ def auto_reset_oversized_sessions(infos: list[dict]) -> dict:
 
         logger.info(f"[auto-reset] {project} ({reason}) — saving context first")
         saved = False
+        res: dict = {}
         try:
-            saved = save_session_context(project)
+            saved = save_session_context(project, out=res)
         except Exception as e:
             logger.error(f"[auto-reset] save_session_context failed for {project}: {e}")
+        if res.get("kind") == "busy":
+            # 같은 세션의 요약(쉼 요약 idlecompact)이 이미 돌고 있다 — 호출이 없었으니 실패도 상한도 세지 않는다
+            stats["deferred"] += 1
+            continue
         stats["summarized"] += 1  # 성공/실패 무관하게 LLM 호출 발생 → 상한 소비
         if saved:
             _save_failures.pop(key, None)

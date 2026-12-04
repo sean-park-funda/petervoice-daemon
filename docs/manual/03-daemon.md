@@ -338,6 +338,13 @@ Claude Code 의 `/advisor <모델>` 은 `-p` 에서도 동작하고 값을 `~/.c
   config: `session_max_context_tokens`(0=끔) · `session_summary_max_failures`.
 - **비우기 전 회고(`session_retro`, 2026-10-31)**: 요약 호출 한 번에 「`docs/playbook.md` 에 `## 회고 <날짜> (세션 리셋 전)` 절(잘 된 방법·실패·유저 피드백,
   15줄, 근거 괄호, 대화에 있던 것만) → 인계 요약」을 시킨다. 다음 세션 인계 메모 끝에 플레이북 안내가 붙는다. 끄기 `session_retro.enabled=false`.
+- **쉼 요약(`daemon/idlecompact.py`, 2026-12-05 · 기본 꺼짐)**: 1시간 넘게 쉬고 이어 간 턴은 프롬프트 캐시가 식어 대화 전체를 다시 쓴다. 그래서 마지막 턴 뒤
+  **50~58분** 쉬었고 문맥이 15만 토큰 이상인 본 세션을 캐시가 따뜻할 때 위와 같은 요약(회고 포함)으로 저장하고 리셋해 둔다 → 다음 메시지는 새 세션 + 인계 메모.
+  턴이 돌고 있거나 대기 메시지가 있으면 · 마지막 턴 뒤 계정 자리가 바뀌었으면(캐시는 계정별 — 세션 기록 `seat_dir` 로 판정) · 요약이 실패했으면 아무것도 하지 않는다.
+  요약이 도는 동안 온 메시지는 프로젝트 잠금에서 기다렸다가 새 세션으로 시작한다. config `session_idle_compact`:
+  `{"enabled": true, "projects": ["<담당 키>" 또는 "*"], "include_branches": false, "idle_min": 50, "max_idle_min": 58, "min_context_tokens": 150000, "retro": true}`
+  — **config.json 을 고치면 재시작 없이 다음 주기(2분)부터 적용**(끄기도 같다). 확인: 로그 `[idle-compact] start/done/kept/skip`, 기록 `~/.claude-daemon/idle-compact.jsonl`
+  (쉼 · 문맥 · 걸린 시간 · 캐시 읽기/쓰기 · warm). 근거 실측(전사 98건): 요약 호출의 캐시 읽기 비중은 쉼 50~60분 0.95, 60분을 넘으면 0.04.
 - **인계 메모를 받는 세션(2026-12-04)**: 새 세션의 시스템 프롬프트 끝에 저장된 메모(「이전 세션 컨텍스트」)가 한 번 붙는다 — 루트 프로젝트(`build_project_prompt`)와
   **브랜치**(`_run_claude` 브랜치 길, 본 세션 키만). 브랜치는 12/04 전까지 주입이 없어 자동 비우기가 저장한 메모를 읽는 곳이 없었다(8일 실측 저장 397 · 주입 0).
   칸반 카드 · 팀 세션 · 데모는 받지 않는다. 확인: 로그 `Injecting session context for <담당> (N chars)`.

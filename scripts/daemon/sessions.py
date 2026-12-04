@@ -29,7 +29,12 @@ def team_session_key(project: str, member_key: str, branch_id: int | None = None
     return f"{project}:{member_key}:{suffix}"
 
 
-def update_session_by_key(key: str, session_id: str, account: str = "default"):
+_SEAT_UNSET = object()
+
+
+def update_session_by_key(key: str, session_id: str, account: str = "default", seat_dir=_SEAT_UNSET):
+    """seat_dir: 이 턴이 돈 CLAUDE_CONFIG_DIR(기본 자리면 None). 프롬프트 캐시는 계정별이라, 쉼 요약(idlecompact)이
+    「마지막 턴과 같은 자리인가」를 이 기록으로 본다. 넘기지 않은 호출은 기록을 건드리지 않는다."""
     now = datetime.now().isoformat()
     with sessions_lock:
         sess = g.sessions.setdefault(key, {"created_at": now, "message_count": 0})
@@ -38,6 +43,8 @@ def update_session_by_key(key: str, session_id: str, account: str = "default"):
         sess["message_count"] = sess.get("message_count", 0) + 1
         if account and account != "default":
             sess["account"] = account
+        if seat_dir is not _SEAT_UNSET:
+            sess["seat_dir"] = seat_dir or ""
     save_sessions()
 
 
@@ -117,19 +124,21 @@ def _process_pending_resets():
     logger.info(f"[pending-reset] Processed {len(projects)} resets")
 
 
-def _save_session_summary(project: str, summary: str):
-    """Save session summary via API."""
+def _save_session_summary(project: str, summary: str) -> bool:
+    """Save session summary via API. 서버에 실제로 저장됐을 때만 True —
+    저장이 안 됐는데 리셋하면 새 세션이 빈손(또는 그 앞 리셋의 낡은 메모)으로 열린다."""
     api_key = config.get("api_key", "")
     if not api_key:
-        return
+        return False
     result = api_request(api_key, "PATCH", "/api/bot/session-summary", body={
         "project": project,
         "summary": summary,
     }, timeout=10)
     if result and result.get("ok"):
         logger.info(f"Session summary saved for {project} ({len(summary)} chars)")
-    else:
-        logger.error(f"Failed to save session summary for {project}")
+        return True
+    logger.error(f"Failed to save session summary for {project}")
+    return False
 
 
 LOST_SESSION_HEAD = "[세션 기록 없음으로 자동 리셋 — 요약 없이 최근 대화 원본]"
@@ -246,8 +255,40 @@ def summary_call_env(config: dict, account_config_dir) -> dict:
     return env
 
 
-def save_session_context(project: str) -> bool:
-    """Save session context before reset: ask Claude to summarize, then store."""
+_summary_inflight: set = set()
+_summary_inflight_lock = threading.Lock()
+
+
+def save_session_context(project: str, retro: bool | None = None, out: dict | None = None,
+                         account_name: str | None = None) -> bool:
+    """Save session context before reset: ask Claude to summarize, then store.
+
+    retro=False 면 회고 없이 요약만(기본 None = 전역 session_retro 대로). out 을 주면 결과를 채운다:
+    kind = "summary"(AI 요약 저장) · "fallback"(요약 실패 → 최근 대화 원본만 저장) · "none"(저장 못 함) · "busy", usage/cost/turns = CLI result 값.
+    서버 저장이 실패하면 False(kind "none") — 호출자는 리셋하지 않는다.
+    account_name 을 주면 그 계정 라벨로 요약을 돌린다(호출자가 이미 해석해 자리를 판정한 경우 — 두 번 해석하다 어긋나지 않게).
+    같은 세션의 요약이 이미 돌고 있으면(2시간 스윕과 쉼 요약이 겹친 경우) 호출하지 않고 False — `--resume` 두 개가 한 세션에 붙지 않게."""
+    key = session_key(project)
+    with _summary_inflight_lock:
+        if key in _summary_inflight:
+            logger.info(f"Session summary already running for {project} — skipped")
+            if out is not None:
+                out["kind"] = "busy"
+            return False
+        _summary_inflight.add(key)
+    try:
+        res: dict = {}
+        ok = _save_session_context(project, retro, res, account_name)
+        if out is not None:
+            out.update(res)
+            out.setdefault("kind", "none")
+        return ok
+    finally:
+        with _summary_inflight_lock:
+            _summary_inflight.discard(key)
+
+
+def _save_session_context(project: str, retro_override: bool | None, out: dict, account_override: str | None = None) -> bool:
     key = session_key(project)
     with sessions_lock:
         sess = g.sessions.get(key)
@@ -258,16 +299,17 @@ def save_session_context(project: str) -> bool:
         conv = _fetch_recent_conversation(project, limit=10, max_chars=recent_max_chars)
         if conv:
             fallback = f"[자동 요약 — 이전 세션 요약 불가, 최근 대화 원본]\n\n{conv}"
-            _save_session_summary(project, fallback)
-            logger.info(f"Session context fallback saved for {project}")
-            return True
+            if _save_session_summary(project, fallback):
+                logger.info(f"Session context fallback saved for {project}")
+                out["kind"] = "fallback"
+                return True
         return False
 
     sid = sess["session_id"]
     project_dir = get_project_dir(project)
 
     # 브랜치 → 부모 → 루트 (카드 823). 전엔 "branch:N" 으로 프로젝트 설정을 조회해 브랜치 요약이 늘 기본 계정으로 돌았다
-    account_name = resolve_account_name(project)
+    account_name = account_override or resolve_account_name(project)
     account_config_dir = seat_config_dir(account_name)
 
     # 다음 세션이 요약을 원본과 대조할 수 있도록 이전 세션 대화 파일 경로를 함께 남긴다.
@@ -282,7 +324,7 @@ def save_session_context(project: str) -> bool:
     # 지어내 '확정'으로 적은 사고가 있었다 (티켓 #29, 2026-10-08).
     recent_raw = _fetch_recent_conversation(project, limit=recent_turns, max_chars=recent_max_chars)
     retro = retro_settings()
-    retro_on = bool(retro.get("enabled")) and not project.startswith("demo_")
+    retro_on = bool(retro.get("enabled")) and not project.startswith("demo_") and retro_override is not False
     playbook_rel = str(retro.get("path") or "docs/playbook.md")
     playbook_abs = os.path.join(project_dir, playbook_rel) if project_dir else playbook_rel
     playbook_mtime_before = os.path.getmtime(playbook_abs) if os.path.exists(playbook_abs) else None
@@ -319,16 +361,42 @@ def save_session_context(project: str) -> bool:
     cmd.extend(["--resume", sid, "--", summary_prompt])
     claude_env = summary_call_env(config, account_config_dir)
 
+    # 19.5MB 세션 요약에 실측 25초. 더 큰 세션(30~70MB)도 있어 60초는 빡빡하므로
+    # 기본 180초로 늘리고 config로 조정 가능하게 한다. 회고가 켜져 있으면 도구 호출이 더 있어 더 길게.
+    wait_sec = config.get("session_summary_timeout_sec", 180)
+    if retro_on:
+        wait_sec = max(int(wait_sec), int(retro.get("timeout_sec") or 420))
+
+    proc = None
+    killer = None
+    timed_out = threading.Event()
     try:
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            # stderr 는 읽지 않으므로 버린다 — PIPE 로 두면 64KB 가 차는 순간 CLI 가 멈춘다
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             # stdin=DEVNULL: CLI가 stdin을 3초 기다리며 "no stdin data received" 경고를
             # 내고 그만큼 늦어진다. 요약은 인자로 프롬프트를 주므로 stdin이 필요 없다.
             stdin=subprocess.DEVNULL,
             cwd=project_dir, env=claude_env, shell=IS_WINDOWS,
         )
+
+        # 아래 읽기 루프는 CLI 가 stdout 을 닫을 때까지 막힌다 — CLI 가 멈추면 호출자(쉼 요약은 프로젝트 잠금을 쥐고 있다)가
+        # 영영 못 돌아온다. 시간이 지나면 죽여서 루프를 끝낸다(2026-12-05).
+        def _kill():
+            timed_out.set()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        killer = threading.Timer(float(wait_sec), _kill)
+        killer.daemon = True
+        killer.start()
+
         summary_text = ""
         final_result = ""
+        got_result = False
+        result_error = False
         for line in proc.stdout:
             line = line.decode("utf-8", errors="replace").strip()
             if not line:
@@ -347,14 +415,16 @@ def save_session_context(project: str) -> bool:
                 if delta.get("type") == "text_delta":
                     summary_text += delta.get("text", "")
             elif etype == "result":
+                got_result = True
+                # 한도 · 인증 · 도구 루프 상한(error_max_turns) 같은 오류 결과는 요약이 아니다 — 그 문구가 인계 메모로 저장되면 안 된다
+                result_error = bool(event.get("is_error")) or (event.get("subtype") or "success") != "success"
                 if event.get("result"):
                     final_result = event["result"]
-        # 19.5MB 세션 요약에 실측 25초. 더 큰 세션(30~70MB)도 있어 60초는 빡빡하므로
-        # 기본 180초로 늘리고 config로 조정 가능하게 한다. 회고가 켜져 있으면 도구 호출이 더 있어 더 길게.
-        wait_sec = config.get("session_summary_timeout_sec", 180)
-        if retro_on:
-            wait_sec = max(int(wait_sec), int(retro.get("timeout_sec") or 420))
-        proc.wait(timeout=wait_sec)
+                out.update(usage=event.get("usage"), cost=event.get("total_cost_usd"), turns=event.get("num_turns"))
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
         # 회고가 켜져 있으면 중간 텍스트(도구 사이의 말)가 섞이므로 마지막 응답(result)만 요약으로 쓴다
         if final_result.strip():
             summary_text = final_result
@@ -366,7 +436,11 @@ def save_session_context(project: str) -> bool:
             else:
                 logger.info(f"[retro] {project} no playbook change")
 
-        if summary_text and len(summary_text) > 20:
+        bad = ("timed out" if timed_out.is_set() else "error result" if result_error
+               else f"exit {proc.returncode} without a result" if (not got_result and proc.returncode not in (0, None)) else "")
+        if bad:
+            logger.warning(f"Session summary call for {project} not usable ({bad}) — using fallback")
+        elif summary_text and len(summary_text) > 20:
             # 슬라이딩 윈도우: 요약(N턴 이전) + 최근 N턴 원문을 함께 저장.
             # 경계는 위 recent_raw로 이미 고정됨(요약에서 제외하도록 지시). 저장/주입 시점 재조회 없음.
             combined = summary_text
@@ -374,18 +448,29 @@ def save_session_context(project: str) -> bool:
                 combined += (f"\n\n## 최근 대화 {recent_turns}건 (발췌 — 메시지당 앞 {recent_max_chars:,}자까지, "
                              f"잘린 메시지는 [잘림] 표시)\n{recent_raw}")
             combined += source_note
-            _save_session_summary(project, combined)
-            return True
+            if _save_session_summary(project, combined):
+                out["kind"] = "summary"
+                return True
+            return False   # 서버 저장 실패 — 폴백도 같은 길이라 다시 쏘지 않는다. 호출자는 리셋하지 않는다
         else:
             logger.warning(f"Summary too short for {project}, using fallback")
     except Exception as e:
         logger.error(f"Failed to get session summary for {project}: {e}")
+    finally:
+        if killer is not None:
+            killer.cancel()
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()   # 예외로 빠져나온 경우 — 남은 프로세스가 같은 세션에 붙어 있지 않게
+            except Exception:
+                pass
 
     conv = _fetch_recent_conversation(project, limit=10, max_chars=recent_max_chars)
     if conv:
         fallback = f"[자동 요약 — AI 요약 실패, 최근 대화 원본]\n\n{conv}{source_note}"
-        _save_session_summary(project, fallback)
-        return True
+        if _save_session_summary(project, fallback):
+            out["kind"] = "fallback"
+            return True
     return False
 
 
