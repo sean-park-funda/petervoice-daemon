@@ -119,6 +119,12 @@ class AutoUpdater(threading.Thread):
             repair_retry_sec=config.get("cli_repair_retry_sec", 1800),
         )
         self._claude_broken_seen = 0   # `claude --version` 연속 실패 수 (복구 판단)
+        self._claude_exec_errno: int | None = None   # 마지막 `claude --version` 이 OSError 로 못 떴을 때의 errno (8 = 글자 파일)
+        self._foreign_logged_at = 0.0  # '남의 계정 설치라 못 고친다' 로그를 마지막으로 남긴 시각 (30분에 한 번)
+        self._last_kick_check = 0.0    # 턴이 깨워서 CLI 점검을 당겨 한 마지막 시각
+        self._claude_broken_since: float | None = None   # '있는데 못 돎'을 처음 본 시각 — 복구 전 최소 관측 시간에 쓴다
+        self._claude_broken_confirmed = False            # 우리 설치 직후에 깨진 것을 직접 확인했다 — 관측 시간을 기다리지 않는다
+        self._npm_busy_since: float | None = None        # 남의 npm 이 도는 것을 처음 본 시각 — 그 설치를 기다려 주는 상한에 쓴다
         self._claude_policy = CliUpdatePolicy(**_policy_kw)
         self._codex_policy = CliUpdatePolicy(**_policy_kw)
 
@@ -416,11 +422,64 @@ class AutoUpdater(threading.Thread):
         return gone
 
     def _claude_version(self, _env: dict, path: str = "claude") -> str:
+        """설치된 claude 버전. 없거나(Errno 2) 실행이 안 되면(Errno 8 등) "" — 예외로 내보내지 않는다.
+
+        2026-12-05 안형수 대표 맥: `npm install -g` 가 플랫폼 패키지를 못 받은 채 rc 0 으로 끝나 `bin/claude.exe` 가
+        「native binary not installed」 500바이트 글자 파일로 남았다. 파일이 '있어서' FileNotFoundError 가 아니라
+        OSError(Errno 8 Exec format error) 가 났고, 여기서 그 예외가 빠져나가 매 5분 `CLI update check failed
+        (non-blocking)` 만 찍혔다 — 복구 경로에 한 번도 닿지 못해 85분 동안 두 계정의 모든 턴이 실패했다.
+        실행 시간 초과(TimeoutExpired)는 잡지 않는다 — 과부하일 뿐일 수 있어 '깨짐'으로 세지 않고 이번 점검만 건너뛴다.
+        """
+        self._claude_exec_errno = None
         try:
             v = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10, env=_env)
         except FileNotFoundError:
             return ""
+        except OSError as e:
+            self._claude_exec_errno = e.errno
+            return ""
         return v.stdout.strip().split()[0] if v.returncode == 0 and v.stdout.strip() else ""
+
+    def _claude_version_checked(self, _env: dict, path: str = "claude") -> str | None:
+        """_claude_version 과 같되, 실행이 제시간에 안 끝나면 None(모름) — 과부하일 수 있어 깨짐으로도 정상으로도 세지 않는다."""
+        try:
+            return self._claude_version(_env, path)
+        except subprocess.TimeoutExpired:
+            logger.warning(f"[updater] `{path} --version` did not answer in 10s — skipping this CLI check (busy machine?)")
+            return None
+
+    _NPM_CLAUDE_RE = r"npm (install|i|add|update|up|upgrade|rm|uninstall|remove) .*@anthropic-ai/claude-code"
+
+    def _other_npm_running(self) -> bool:
+        """지금 다른 프로세스가 npm 으로 claude-code 를 깔거나 지우는 중인가 (사람 · CLI 자체 갱신 · 같은 맥의 다른 계정 데몬).
+        이 스레드의 npm 은 동기 실행이라 여기 왔을 때는 돌고 있지 않다 — 보이는 것은 전부 남의 것이다.
+        그 설치 도중의 실행 파일은 잠깐 없거나 글자 파일이다. 그때 우리가 지우고 다시 깔면 두 npm 이 같은 폴더에서 부딪힌다."""
+        try:
+            r = subprocess.run(["pgrep", "-f", self._NPM_CLAUDE_RE], capture_output=True, text=True, timeout=5)
+            return r.returncode == 0 and bool(r.stdout.strip())
+        except Exception:
+            return False     # pgrep 없음(Windows) 등 — 모르면 막지 않는다
+
+    def _foreign_install(self, _env: dict) -> tuple[bool, str]:
+        """전역 npm 폴더가 이 계정이 쓸 수 없는 곳이면 (True, 주인 계정 이름).
+
+        한 맥에서 두 OS 계정의 데몬이 `/opt/homebrew/bin/claude` 하나를 같이 쓰는 경우(대표 맥 위의 Sean 전용 계정 등).
+        쓸 수 없는 쪽은 설치도 복구도 못 한다 — 시도하지 않고, 누가 고쳐야 하는지만 로그에 남긴다.
+        """
+        root = self._npm_root(_env)
+        if not root or not os.path.isdir(root):
+            return False, ""          # 판단 불가(폴더가 아직 없음 등) — 예전처럼 npm 에 맡긴다
+        scope = os.path.join(root, "@anthropic-ai")
+        target = scope if os.path.isdir(scope) else root
+        if os.access(target, os.W_OK):
+            return False, ""
+        owner = ""
+        try:
+            import pwd
+            owner = pwd.getpwuid(os.stat(target).st_uid).pw_name
+        except Exception:
+            pass
+        return True, owner
 
     @staticmethod
     def _claude_present(_env: dict) -> str | None:
@@ -453,15 +512,21 @@ class AutoUpdater(threading.Thread):
     def _clean_reinstall_claude(self, _env: dict, latest: str) -> str:
         """공식 처방: 본체·플랫폼 패키지·죽은 npm 의 찌꺼기를 전부 지우고 다시 깐다. 설치된 버전(실행 확인) 또는 ""."""
         import shutil
-        root = self._npm_root(_env)
-        self._remove_stray_platform_packages(_env)
-        self._remove_retired_leftovers(root)
-        subprocess.run(["npm", "rm", "-g", "@anthropic-ai/claude-code"],
-                       capture_output=True, text=True, timeout=120, env=_env)
-        main_dir = os.path.join(root, "@anthropic-ai", "claude-code") if root else ""
-        if main_dir and os.path.isdir(main_dir):
-            shutil.rmtree(main_dir, ignore_errors=True)
-        ok, why = self._npm_install_claude(_env, latest)
+        import daemon.globals as g
+        # 지우는 단계부터 '설치 중'으로 알린다 — 그 사이 시작한 턴이 120초 기본 재시도만 하고 죽지 않게 (2026-12-05)
+        g.cli_install_inflight = True
+        try:
+            root = self._npm_root(_env)
+            self._remove_stray_platform_packages(_env)
+            self._remove_retired_leftovers(root)
+            subprocess.run(["npm", "rm", "-g", "@anthropic-ai/claude-code"],
+                           capture_output=True, text=True, timeout=120, env=_env)
+            main_dir = os.path.join(root, "@anthropic-ai", "claude-code") if root else ""
+            if main_dir and os.path.isdir(main_dir):
+                shutil.rmtree(main_dir, ignore_errors=True)
+            ok, why = self._npm_install_claude(_env, latest)
+        finally:
+            g.cli_install_inflight = False
         if not ok:
             logger.warning(f"[updater] clean reinstall failed: {why}")
         new_path = self._claude_present(_env)
@@ -474,6 +539,26 @@ class AutoUpdater(threading.Thread):
 
     def _repair_claude_cli(self, _env: dict, reason: str):
         """실행 파일이 없거나 돌지 않을 때 — 장애 복구. 턴 유무·6h 백오프를 기다리지 않는다 (2026-11-17)."""
+        foreign, owner = self._foreign_install(_env)
+        if foreign:
+            now = time.monotonic()
+            if not self._foreign_logged_at or now - self._foreign_logged_at >= 1800:
+                self._foreign_logged_at = now
+                logger.error(f"[updater] Claude CLI {reason} — cannot repair from this account: the global npm install "
+                             f"belongs to another account (owner={owner or '?'}). Turns fail until that account reinstalls it "
+                             "(its daemon repairs it by itself, or by hand as that account: npm rm -g @anthropic-ai/claude-code "
+                             "@anthropic-ai/claude-code-darwin-arm64, then npm i -g @anthropic-ai/claude-code)")
+            return
+        if self._other_npm_running():
+            now = time.monotonic()
+            if self._npm_busy_since is None:
+                self._npm_busy_since = now
+                logger.warning(f"[updater] Claude CLI {reason} — another npm is installing/removing claude-code right now; "
+                               f"waiting for it (up to {self._install_timeout()}s) before repairing")
+            if now - self._npm_busy_since < self._install_timeout():
+                return
+            logger.error("[updater] the other npm has been running past the install limit — repairing anyway")
+        self._npm_busy_since = None
         ok, why = self._claude_policy.decide_repair()
         if not ok:
             if self._claude_policy.should_log_defer("repair", why):
@@ -482,7 +567,7 @@ class AutoUpdater(threading.Thread):
         self._claude_policy.note_repair_attempt()
         latest = self._latest_claude_version(_env) or "latest"
         logger.error(f"[updater] Claude CLI {reason} — repairing now with a clean reinstall of @anthropic-ai/claude-code@{latest} "
-                     f"(up to {self._install_timeout()}s; turns fail with Errno 2 until this finishes)")
+                     f"(up to {self._install_timeout()}s; turns that start meanwhile wait for it)")
         v = self._clean_reinstall_claude(_env, latest)
         if v:
             logger.info(f"[updater] Claude CLI repaired: {v}")
@@ -498,22 +583,40 @@ class AutoUpdater(threading.Thread):
                          "npm rm -g @anthropic-ai/claude-code @anthropic-ai/claude-code-darwin-arm64 && "
                          "npm i -g @anthropic-ai/claude-code")
 
-    def _update_claude_cli(self, _env: dict):
+    def _update_claude_cli(self, _env: dict, repair_only: bool = False):
         """Update @anthropic-ai/claude-code to latest — 시점은 CliUpdatePolicy 가 정한다.
-        실행 파일이 없거나(Errno 2) 돌지 않으면 업데이트가 아니라 복구다 — _repair_claude_cli (2026-11-17)."""
-        current = self._claude_version(_env)
+        실행 파일이 없거나(Errno 2) 돌지 않으면(Errno 8 글자 파일 등) 업데이트가 아니라 복구다 — _repair_claude_cli (2026-11-17).
+        repair_only: 턴이 깨워서 당겨 하는 점검 — 깨졌는지만 보고, 멀쩡하면 새 버전 설치는 정규 주기에 맡긴다."""
+        current = self._claude_version_checked(_env)
+        if current is None:
+            return                                    # 제시간에 답이 없었다 — 모름. 세지도 풀지도 않는다
         if not current:
             path = self._claude_present(_env)
             if path is None:
                 self._claude_broken_seen = 2          # 파일 자체가 없다 — 바로 복구
                 reason = "binary missing (Errno 2)"
             else:
-                self._claude_broken_seen += 1         # 파일은 있는데 --version 이 실패 — 두 번 연속이면 복구(일시 오류 제외)
-                reason = f"binary at {path} not runnable"
+                # 파일은 있는데 실행이 안 됨 — 두 번 연속이고 처음 본 지 BROKEN_MIN_AGE 가 지나야 복구한다.
+                # 턴이 깨우면(kick) 점검이 20초마다 돌 수 있어서, 횟수만으로는 남의 정상 설치 도중의 몇 초를 깨짐으로 볼 수 있다.
+                now = time.monotonic()
+                if self._claude_broken_since is None:
+                    self._claude_broken_since = now
+                self._claude_broken_seen += 1
+                err = self._claude_exec_errno
+                reason = f"binary at {path} not runnable" + (f" (Errno {err} {os.strerror(err)})" if err else "")
+                if self._claude_broken_seen >= 2 and now - self._claude_broken_since < self.BROKEN_MIN_AGE \
+                        and not self._claude_broken_confirmed:
+                    return
             if self._claude_broken_seen >= 2:
                 self._repair_claude_cli(_env, reason)
             return
         self._claude_broken_seen = 0
+        self._claude_broken_since = None
+        self._claude_broken_confirmed = False
+        self._npm_busy_since = None
+        self._foreign_logged_at = 0.0
+        if repair_only:
+            return
 
         latest = self._latest_claude_version(_env)
         if not latest or current == latest:
@@ -525,6 +628,12 @@ class AutoUpdater(threading.Thread):
             self._log_defer("Claude CLI", self._claude_policy, latest, why)
             return
 
+        foreign, owner = self._foreign_install(_env)
+        if foreign:
+            # 다른 OS 계정이 깐 전역 설치 — 이 계정은 못 쓴다. 올리는 일은 주인 쪽 데몬에 맡긴다.
+            self._log_defer("Claude CLI", self._claude_policy, latest, f"installed by another account ({owner or '?'})")
+            return
+
         logger.info(f"[updater] Updating Claude CLI: {current} → {latest} (up to {self._install_timeout()}s)")
         # 플랫폼 패키지는 본체의 optionalDependencies 로 따라온다. 전역에 따로 깔지 않는다(두 벌이면 install.cjs 가 거절).
         self._remove_stray_platform_packages(_env)
@@ -533,15 +642,20 @@ class AutoUpdater(threading.Thread):
             self._claude_policy.note_failure(latest)
             logger.warning(f"[updater] Claude CLI update failed: {why} — next try for {latest} in "
                            f"{self._claude_policy.retry_sec / 3600:.0f}h")
-            if self._claude_present(_env) is None:
-                # 죽은 npm 이 실행 파일을 없앴다 — 다음 점검(5분)에서 복구 경로가 바로 다시 깐다
-                logger.error("[updater] claude binary is missing after the failed update — repair will run on the next check")
+            if self._claude_version_checked(_env) == "":
+                # 죽은 npm 이 실행 파일을 없앴거나 못 도는 채로 남겼다 — 다음 점검(5분)에서 '두 번 연속'을 기다리지 않고 바로 다시 깐다
+                self._claude_broken_seen = 2
+                self._claude_broken_confirmed = True
+                logger.error("[updater] claude binary is missing or not runnable after the failed update — repair will run on the next check")
             return
 
         new_path = self._claude_present(_env)
-        v = self._claude_version(_env, new_path or "claude")
+        v = self._claude_version_checked(_env, new_path or "claude")
+        if v is None:
+            return      # 설치는 끝났고 실행 확인만 제시간에 못 했다 — 다음 점검이 다시 본다
         if not v:
-            # 설치는 됐다는데 실행이 안 됨 — 공식 처방(본체·플랫폼 패키지 둘 다 지우고 재설치)을 한 번만 해 본다
+            # 설치는 됐다는데 실행이 안 됨(2026-12-05: 플랫폼 패키지를 못 받은 채 npm rc 0 → 500바이트 글자 파일) —
+            # 공식 처방(본체·플랫폼 패키지 둘 다 지우고 재설치)을 한 번만 해 본다
             logger.warning("[updater] Claude CLI binary broken after update — trying the clean reinstall once")
             v = self._clean_reinstall_claude(_env, latest)
             new_path = self._claude_present(_env)
@@ -553,8 +667,10 @@ class AutoUpdater(threading.Thread):
                 g.CLAUDE_CMD = new_path
         else:
             self._claude_policy.note_failure(latest)
-            logger.error("[updater] Claude CLI still broken after clean reinstall — manual fix needed: "
-                         "npm rm -g @anthropic-ai/claude-code @anthropic-ai/claude-code-darwin-arm64 && "
+            self._claude_broken_seen = 2   # 다음 점검(5분)에서 복구 경로가 바로 다시 깐다 — 그 뒤로는 repair_retry_sec 마다
+            self._claude_broken_confirmed = True
+            logger.error("[updater] Claude CLI still broken after clean reinstall — repair will retry on the next check; "
+                         "manual fix: npm rm -g @anthropic-ai/claude-code @anthropic-ai/claude-code-darwin-arm64 && "
                          "npm i -g @anthropic-ai/claude-code")
 
     def _update_codex_cli(self, _env: dict):
@@ -787,6 +903,32 @@ class AutoUpdater(threading.Thread):
             except Exception as e:
                 self._consecutive_failures += 1
                 logger.error(f"[updater] Check error: {e}")
-            shutdown_event.wait(self.CHECK_INTERVAL)
+            self._sleep_until_next_check()
 
         logger.info("[updater] Auto-updater stopped")
+
+    KICK_MIN_INTERVAL = 20  # 초 — 턴이 깨운 CLI 점검 사이의 최소 간격
+    BROKEN_MIN_AGE = 60     # 초 — '있는데 못 도는' 실행 파일을 처음 본 뒤 복구까지 최소 관측 시간(턴의 기본 재시도 120초 안)
+
+    def _sleep_until_next_check(self):
+        """다음 정규 점검까지 쉰다. 그 사이 턴이 「claude 가 없다 · 못 돈다」로 깨우면(globals.cli_check_kick) CLI 가
+        깨졌는지만 당겨서 본다 — 5분 주기를 기다리는 동안 들어온 턴이 줄줄이 실패하지 않게 (2026-12-05).
+        복구가 시작되면 globals.cli_install_inflight 가 서고, 깨운 턴은 그 설치가 끝날 때까지 기다렸다 이어 간다."""
+        import daemon.globals as g
+        deadline = time.monotonic() + self.CHECK_INTERVAL
+        while not shutdown_event.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            if not g.cli_check_kick.wait(min(left, 1.0)):
+                continue
+            g.cli_check_kick.clear()
+            now = time.monotonic()
+            if now - self._last_kick_check < self.KICK_MIN_INTERVAL or not config.get("auto_update_enabled", True):
+                continue
+            self._last_kick_check = now
+            try:
+                from daemon.globals import _extended_path
+                self._update_claude_cli({**os.environ, "PATH": _extended_path()}, repair_only=True)
+            except Exception as e:
+                logger.warning(f"[updater] CLI check requested by a failed spawn did not finish: {e}")

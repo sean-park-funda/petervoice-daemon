@@ -542,7 +542,8 @@ def _run_claude(
         # browser-handoff 등 스킬이 API 회신을 정확한 대화로 받기 위해 사용.
         # basename $PWD 방식은 브랜치·공유 디렉토리에서 틀린다 (2026-07-30 실측)
         claude_env["PV_PROJECT"] = project
-        # 실행 파일이 잠깐 없으면(업데이터의 npm 교체 공백) 바로 죽지 않고 기다렸다 다시 시도한다 (2026-11-16, utils 참조)
+        # 실행 파일이 잠깐 없거나 못 돌면(업데이터의 npm 교체 공백 · 덜 깔린 글자 파일) 바로 죽지 않고 기다렸다 다시 시도한다
+        # (2026-11-16, utils 참조). 실패할 때마다 업데이터를 깨워 복구를 당긴다 (2026-12-05).
         proc = popen_retry_missing_binary(
             lambda c: subprocess.Popen(
                 c,
@@ -560,6 +561,7 @@ def _run_claude(
             # 업데이터가 CLI 를 설치·복구하는 중이면 설치가 끝날 때까지 더 기다린다 — 고객 맥에서 3~5분 (2026-11-17)
             extend_while=lambda: getattr(g, "cli_install_inflight", False),
             max_sec=int(config.get("cli_install_timeout_sec", 900) or 900) + 60,
+            on_broken=g.cli_check_kick.set,
         )
 
         # ── 실행 중 전달 창구 (스트리밍 입력일 때만) ──
