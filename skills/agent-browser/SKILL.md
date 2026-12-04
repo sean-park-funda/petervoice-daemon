@@ -2,7 +2,7 @@
 name: agent-browser
 description: Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task. Triggers include requests to "open a website", "fill out a form", "click a button", "take a screenshot", "scrape data from a page", "test this web app", "login to a site", "automate browser actions", or any task requiring programmatic web interaction.
 allowed-tools: Bash(npx agent-browser:*), Bash(agent-browser:*)
-pv_version: "1.4.1"
+pv_version: "1.5.0"
 ---
 
 # Browser Automation with agent-browser
@@ -174,7 +174,9 @@ agent-browser --auto-connect open https://example.com
 agent-browser --auto-connect snapshot
 
 # Or with explicit CDP port — 피터보이스에서는 데몬이 주입한 PV_CDP_PORT 를 쓴다(공유 맥 테넌트는 19000+uid)
-agent-browser --cdp "${PV_CDP_PORT:-9222}" snapshot
+# 여러 에이전트가 같이 쓰는 브라우저이므로 세션 이름 + --pin-tab 으로 내 탭을 묶는다 (아래 "Shared Browser" 절)
+agent-browser --cdp "${PV_CDP_PORT:-9222}" --session myproj-lookup-cdp --pin-tab open https://example.com
+agent-browser --cdp "${PV_CDP_PORT:-9222}" --session myproj-lookup-cdp --pin-tab snapshot -i
 ```
 
 ### Visual Browser (Debugging)
@@ -254,12 +256,30 @@ When dealing with consistently slow websites, use `wait --load networkidle` afte
    맥의 127.0.0.1 포트는 계정 사이에 공유된다. 붙을 포트는 반드시 `${PV_CDP_PORT:-9222}`(데몬 주입)이고, 붙기 전에 소유를 한 줄로 확인한다:
    `/usr/sbin/lsof -nP -a -u $(id -u) -iTCP:${PV_CDP_PORT:-9222} -sTCP:LISTEN` 이 비어 있는데 `curl -s 127.0.0.1:${PV_CDP_PORT:-9222}/json/version` 이
    응답하면 남의 브라우저 — 붙지 않는다(`start-browser.sh` 는 이 경우 exit 2). `--auto-connect` 는 공유 맥에서 금지(남의 CDP 를 찾아 붙는다).
-1. **CDP 공유 브라우저(`--cdp 9222`)의 활성 탭 포인터는 모든 접속자가 공유한다.** `--session`을 나눠도 다른 에이전트가 `open`을 실행하면 활성 탭이 그쪽으로 이동해 내 명령이 남의 탭에 들어간다. 공유 브라우저에서는:
-   - `tab new`로 내 탭을 만들고 탭 id(tN)를 확보
-   - **매 명령 직전 `tab tN`으로 내 탭을 다시 활성화**
-   - **일이 끝나면 `tab close` 로 내 탭을 닫아라.** 이 지침이 탭을 만들라고 시키는 만큼
-     안 닫으면 공유 브라우저에 탭이 쌓인다 — 남들이 계속 쓰는 브라우저라 아무도 안 치운다.
-   - 이 완화책도 완전하지 않으므로 **짧은 조회에만** 공유 브라우저를 사용
+1. **CDP 공유 브라우저(`--cdp 9222`)의 활성 탭은 모든 접속자가 공유한다 — 세션 이름 + `--pin-tab` 으로 내 탭을 묶어라.**
+   `--session` 만 나눠서는 다른 에이전트가 `open` 을 실행할 때 활성 탭이 그쪽으로 이동해 내 명령이 남의 탭에 들어간다.
+   agent-browser **0.34.0 이상**은 `--pin-tab` 으로 세션마다 자기 탭을 묶는다(2026-12-04 실측 0.45.0: 남의 탭 읽기 0/40 ·
+   남의 탭에 입력 0/30, 고정하지 않으면 30/30 틀림).
+   ```bash
+   # 이름은 담당·작업마다 다르게, 전용 세션에 쓰는 이름과 겹치지 않게 (예: <프로젝트>-<작업>-cdp)
+   agent-browser --cdp "${PV_CDP_PORT:-9222}" --session myproj-lookup-cdp --pin-tab open <URL>   # 내 탭이 새로 생겨 묶인다
+   agent-browser --cdp "${PV_CDP_PORT:-9222}" --session myproj-lookup-cdp --pin-tab snapshot -i
+   agent-browser --cdp "${PV_CDP_PORT:-9222}" --session myproj-lookup-cdp --pin-tab tab close    # 끝나면 내 탭을 닫고
+   agent-browser --cdp "${PV_CDP_PORT:-9222}" --session myproj-lookup-cdp close                  # 연결을 끊는다(공유 크롬은 안 닫힌다)
+   ```
+   - **세션 이름을 반드시 붙인다.** 이름 없이 `--pin-tab` 만 쓰면 모두가 `default` 세션의 탭 하나를 같이 써서 그대로 덮어쓴다.
+   - **전용 세션과 같은 이름을 쓰지 않는다.** 같은 이름을 전용 세션으로 쓴 적이 있으면 첫 명령이 `tab_gone` 으로 멈추고,
+     그 전용 세션이 떠 있는 중이면 `--cdp` 를 붙이는 순간 그 브라우저가 닫힌다.
+   - **`tab_gone` 오류 = 묶어 둔 내 탭이 사라졌다**(내가 `tab close` 했거나, 누가 닫았거나, 크롬이 다시 떴다). `open` 을 포함해
+     모든 명령이 멈춘다. **`tab new <URL>` 을 한 번 실행하면 새 탭이 묶여 풀린다.** 같은 이름을 다시 쓰는 작업은 첫 명령이
+     `tab_gone` 일 수 있다.
+   - `--pin-tab` 은 세션에 한 번 켜면 유지된다. `close` 만 하면 내 탭이 남아 같은 이름으로 다시 부를 때 이어 붙는다.
+   - **일이 끝나면 `tab close` 로 내 탭을 닫아라**(다른 세션의 탭은 닫히지 않는다). 안 닫으면 공유 브라우저에 탭이
+     쌓인다 — 남들이 계속 쓰는 브라우저라 아무도 안 치운다.
+   - 고정은 **탭만** 나눈다. 쿠키·로그인은 프로필 하나를 같이 쓰고 누가 크롬을 다시 띄우면 전원의 탭이 사라진다.
+     그래서 공유 브라우저는 여전히 **짧은 조회에만** 쓴다.
+   - **옛 판(0.34.0 미만)** 은 `--pin-tab` 이 `Unknown command: --pin-tab` 으로 실패한다(`agent-browser --version` 으로 확인).
+     옛 판에서는 `tab new` 로 내 탭 id(tN)를 확보하고 **매 명령 직전 `tab tN`** 으로 내 탭을 다시 활성화한다(완전하지 않다).
 2. **별도 CDP 포트(9223 등)를 띄워도 격리되지 않는다.** agent-browser가 실행 중인 CDP 브라우저를 자동 탐색해 붙기 때문에 몇 초 만에 다른 에이전트의 페이지가 흘러들어온다. 포트 분리는 해법이 아니다.
 3. **긴 작업(폼 작성·결제·다단계 플로우)은 반드시 전용 세션으로:**
    ```bash
@@ -282,6 +302,16 @@ When dealing with consistently slow websites, use `wait --load networkidle` afte
    (10코어 기준 정상은 10 안팎). 가장 오래된 것은 13일째 돌고 있었다.
    운영 머신에는 24시간 넘은 인스턴스를 정리하는 리퍼(`scripts/ops/agent-browser-reaper.sh`)를
    걸어두지만, **그건 안전망이지 면허가 아니다.** 쓴 사람이 닫아라.
+
+8. **판에 따라 달라지는 것 (0.33.0 ↔ 0.45.0, 2026-12-04 실측 — `agent-browser --version` 으로 확인).**
+   - 0.33.1 부터 **1시간 명령이 없으면 데몬이 자기가 띄운 브라우저를 닫는다.** `--restore` 없는 전용 세션은 그때 로그인·탭을
+     잃는다 → 전용 세션은 `--restore` 필수. 시간은 `~/.agent-browser/config.json` 의 `"idleTimeout"`(밀리초)으로 바꾼다.
+   - 0.44.0 부터 **모르는 옵션은 오류**(전에는 무시되거나 파일 이름·선택자로 읽혔다) — `agent-browser <명령> --help` 로 확인.
+     페이지가 새로 뜬 뒤 옛 `@eN` 을 쓰면 "no longer loaded" 오류 → `snapshot` 을 다시 찍는다.
+   - 판이 바뀐 직후에는 `Daemon version mismatch detected, restarting` 이 한 번 나오고 세션이 다시 뜬다
+     (`--restore` 세션은 로그인 유지, 열려 있던 페이지는 사라짐 → 다시 `open`).
+   - 출력에 「Chrome … is behind the current stable release」 경고가 섞여도 **공유 브라우저를 다시 띄우거나
+     `agent-browser install` 을 실행하지 마라**(공유 브라우저는 로그인 세션을 들고 있다).
 
 ## Session Management and Cleanup
 
