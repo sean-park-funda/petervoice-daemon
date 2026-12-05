@@ -399,5 +399,146 @@ finally:
     _g.sessions = _keep
     _sessions.save_sessions = _orig_save
 
+# ── 자동 비우기의 「메시지 적은 세션」 길: LLM 요약은 없어도 메모는 남기고 리셋한다 (2026-12-05) ──
+_ar = {"memo": [], "reset": [], "save": [], "order": [], "ret": "saved"}
+
+
+def _ar_memo(key, session_id, message_count, reason, seat_dir=None):
+    _ar["memo"].append((key, session_id, message_count, reason, seat_dir))
+    _ar["order"].append("memo")
+    if isinstance(_ar["ret"], Exception):
+        raise _ar["ret"]
+    return _ar["ret"]
+
+
+def _ar_reset(project, reason="", key_override=None):
+    _ar["reset"].append((project, key_override, reason))
+    _ar["order"].append("reset")
+
+
+def _ar_save(project, out=None, **kw):
+    _ar["save"].append(project)
+    if out is not None:
+        out["kind"] = "summary"
+    return True
+
+
+def _ar_run(infos, ret="saved", clear_failures=True, live=None):
+    for k in ("memo", "reset", "save", "order"):
+        _ar[k].clear()
+    _ar["ret"] = ret
+    if clear_failures:
+        autoreset._save_failures.clear()
+    # 수집 때와 같은 세션이 살아 있어야 리셋한다 — live 로 「수집 뒤에 바뀐 세션」을 만든다
+    _g.sessions = live if live is not None else {i["key"]: {"session_id": i["session_id"], "message_count": i["message_count"]} for i in infos}
+    return autoreset.auto_reset_oversized_sessions(infos)
+
+
+def _info(project="peter-voice", msgs=2, ctx=357000, life=1.0, sid="sidA", seat="/seats/a"):
+    return {"project": project, "key": f"{project}:default", "session_id": sid, "seat_dir": seat, "message_count": msgs,
+            "lifetime_hours": life, "jsonl_mb": 1.0, "context_tokens": ctx}
+
+
+_ar_orig = {k: getattr(autoreset, k) for k in ("save_stale_reset_memo", "reset_session", "save_session_context")}
+_ar_sessions_keep = _g.sessions
+autoreset.save_stale_reset_memo, autoreset.reset_session, autoreset.save_session_context = _ar_memo, _ar_reset, _ar_save
+_stale_cfg_keep = {k: autoreset.config.get(k) for k in ("session_stale_memo", "session_stale_message_count", "session_max_context_tokens",
+                                                          "session_summary_max_failures", "session_max_lifetime_hours")}
+for _k in _stale_cfg_keep:
+    autoreset.config.pop(_k, None)
+try:
+    st_ = _ar_run([_info()])
+    check("stale: a big few-message session leaves a memo, then resets", _ar["order"] == ["memo", "reset"] and st_["stale"] == 1 and st_["stale_memo"] == 1
+          and st_["summarized"] == 0 and not _ar["save"], (st_, _ar))
+    check("stale: memo gets the session key, id, count, reason and seat", _ar["memo"] == [("peter-voice:default", "sidA", 2, "context 357k>=250k", "/seats/a")], _ar["memo"])
+    check("stale: reset reason says the memo was saved", _ar["reset"] == [("peter-voice", "peter-voice:default", "auto-reset stale (context 357k>=250k, 2msg, memo saved)")], _ar["reset"])
+
+    st_ = _ar_run([_info()], ret="failed")
+    check("stale: a failed memo keeps the session for the next cycle", not _ar["reset"] and st_["deferred"] == 1 and st_["stale"] == 0
+          and autoreset._save_failures.get("stale:peter-voice:default") == 1, (st_, _ar, autoreset._save_failures))
+    _ar_run([_info()], ret="failed", clear_failures=False)
+    st_ = _ar_run([_info()], ret="failed", clear_failures=False)
+    check("stale: after 3 failed memos in a row it resets anyway and forgets the count", len(_ar["reset"]) == 1 and "memo failed" in _ar["reset"][0][2]
+          and st_["stale"] == 1 and st_["stale_memo"] == 0 and not autoreset._save_failures, (st_, _ar))
+    _ar_run([_info()], ret="failed")
+    st_ = _ar_run([_info()], ret="saved", clear_failures=False)
+    check("stale: a later success clears the failure count", len(_ar["reset"]) == 1 and not autoreset._save_failures)
+
+    st_ = _ar_run([_info()], ret=RuntimeError("boom"))
+    check("stale: an exception in the memo counts as a failure (no reset, no crash)", not _ar["reset"] and st_["deferred"] == 1)
+
+    for _ret in ("empty", "skip"):
+        st_ = _ar_run([_info()], ret=_ret)
+        check(f"stale: memo {_ret} still resets", len(_ar["reset"]) == 1 and f"memo {_ret})" in _ar["reset"][0][2] and st_["stale_memo"] == 0, _ar["reset"])
+
+    st_ = _ar_run([_info(msgs=0, ctx=1000, life=50.0)])
+    check("stale: a session with no messages is reset without touching the memo", not _ar["memo"] and len(_ar["reset"]) == 1 and "0msg, memo off)" in _ar["reset"][0][2], _ar)
+
+    autoreset.config["session_stale_memo"] = False
+    st_ = _ar_run([_info()])
+    check("stale: session_stale_memo=false restores the old behaviour", not _ar["memo"] and len(_ar["reset"]) == 1 and "memo off)" in _ar["reset"][0][2])
+    autoreset.config.pop("session_stale_memo", None)
+
+    st_ = _ar_run([_info(msgs=10)])
+    check("stale: a session with more messages still takes the LLM summary path", _ar["save"] == ["peter-voice"] and not _ar["memo"] and st_["summarized"] == 1
+          and _ar["reset"] == [("peter-voice", "peter-voice:default", "auto-reset (context 357k>=250k)")], (st_, _ar))
+
+    st_ = _ar_run([_info("a", msgs=1), _info("b", msgs=3, ctx=10, life=49.0)])
+    check("stale: lifetime-only few-message sessions leave a memo too", [m[0] for m in _ar["memo"]] == ["a:default", "b:default"] and st_["stale_memo"] == 2, _ar["memo"])
+
+    # 턴(또는 쉼 요약)이 프로젝트 잠금을 쥐고 있으면 메모도 리셋도 하지 않는다 — 쉼 요약이 방금 쓴 LLM 요약을 덮지 않게
+    _lk = autoreset._project_lock("peter-voice")
+    _lk.acquire()
+    try:
+        st_ = _ar_run([_info(), _info("other")])
+        check("stale: a project whose lock is held is left for the next cycle; others go on", [m[0] for m in _ar["memo"]] == ["other:default"]
+              and [r[0] for r in _ar["reset"]] == ["other"] and st_["deferred"] == 1 and st_["stale"] == 1 and not autoreset._save_failures, (st_, _ar))
+    finally:
+        _lk.release()
+    st_ = _ar_run([_info()])
+    check("stale: the lock is released after a reset (the next cycle can take it)", len(_ar["reset"]) == 1 and not _lk.locked())
+    _ar_run([_info()], ret="failed")
+    _ar_run([_info()], ret=RuntimeError("boom"))
+    check("stale: the lock is released after a failed or raising memo", not _lk.locked())
+    check("stale: the lock is the worker's lock for that project", _g.project_locks.get("peter-voice") is _lk)
+
+    # 수집 뒤에 세션이 바뀌었으면(턴이 한 번 더 돌았거나 이미 리셋됨) 건드리지 않는다
+    st_ = _ar_run([_info()], live={"peter-voice:default": {"session_id": "sidA", "message_count": 3}})
+    check("stale: a session that got another message since the scan is not reset", not _ar["memo"] and not _ar["reset"] and st_["deferred"] == 1, (st_, _ar))
+    st_ = _ar_run([_info()], live={"peter-voice:default": {"session_id": "sidNEW", "message_count": 2}})
+    check("stale: a session replaced since the scan is not reset", not _ar["memo"] and not _ar["reset"] and st_["deferred"] == 1)
+    st_ = _ar_run([_info()], live={})
+    check("stale: a session already gone is not reset again and leaves no memo", not _ar["memo"] and not _ar["reset"] and st_["deferred"] == 1)
+
+    # 실패 횟수는 LLM 요약 길과 따로 센다
+    _ar_run([_info()], ret="failed")
+    _ar_run([_info()], ret="failed", clear_failures=False)
+    autoreset.save_session_context = lambda project, out=None, **kw: False
+    st_ = _ar_run([_info(msgs=10)], clear_failures=False)
+    check("stale: two failed memos do not make the first failed LLM summary give up", not _ar["reset"] and st_["gave_up"] == 0
+          and autoreset._save_failures == {"stale:peter-voice:default": 2, "peter-voice:default": 1}, (st_, autoreset._save_failures))
+    autoreset.save_session_context = _ar_save
+finally:
+    _g.sessions = _ar_sessions_keep
+    for _k, _v in _ar_orig.items():
+        setattr(autoreset, _k, _v)
+    for _k, _v in _stale_cfg_keep.items():
+        if _v is None:
+            autoreset.config.pop(_k, None)
+        else:
+            autoreset.config[_k] = _v
+    autoreset._save_failures.clear()
+
+_infos_real = None
+_keep_sessions = _g.sessions
+try:
+    _g.sessions = {"coo:default": {"session_id": "sidZ", "seat_dir": "/seats/z", "message_count": 2, "created_at": _dt.now().isoformat()},
+                   "old:default": {"session_id": "sidY", "message_count": 1}}
+    _infos_real = {i["key"]: i for i in autoreset.collect_sessions_info()}
+finally:
+    _g.sessions = _keep_sessions
+check("collect: info carries the session id and the seat the last turn ran in", _infos_real["coo:default"]["session_id"] == "sidZ"
+      and _infos_real["coo:default"]["seat_dir"] == "/seats/z" and _infos_real["old:default"]["seat_dir"] == "", _infos_real)
+
 print("\nFAILS:", fails)
 sys.exit(1 if fails else 0)

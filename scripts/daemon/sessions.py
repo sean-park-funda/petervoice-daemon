@@ -13,7 +13,7 @@ from daemon.limits import build_claude_env, seat_config_dir, resolve_account_nam
 from daemon.globals import (
     config, sessions_lock, shutdown_event, logger,
     DAEMON_DIR, SESSIONS_PATH, PENDING_RESETS_PATH, CODEX_SESSIONS_PATH, GEMINI_SESSIONS_PATH,
-    CLAUDE_CMD, IS_WINDOWS,
+    CLAUDE_CMD, IS_WINDOWS, SESSION_MANAGER_PROJECT,
 )
 from daemon.supabase import resolve_user_id, get_project_dir, _fetch_project_settings, _fetch_recent_conversation
 from daemon.api import api_request
@@ -142,14 +142,27 @@ def _save_session_summary(project: str, summary: str) -> bool:
 
 
 LOST_SESSION_HEAD = "[세션 기록 없음으로 자동 리셋 — 요약 없이 최근 대화 원본]"
+LOST_SESSION_INTRO = ("이전 세션의 기록 파일을 찾지 못해 요약 없이 새 세션으로 넘어왔습니다. 아래 발췌보다 앞선 대화는 이 메모에 없으니 "
+                      "필요하면 대화 조회 API 로 거슬러 올라가 확인하세요.")
 LOST_SESSION_OLDER_MARK = "\n\n## 그 전에 저장돼 있던 인계 메모\n"
 LOST_SESSION_OLDER_NOTE = ("잃은 세션이 시작되기 전에 저장된 것이라 낡았을 수 있습니다. 위 최근 대화와 어긋나면 최근 대화가 맞고, "
                            "여기 적힌 '원본 기록' 파일도 잃은 세션이 아니라 그 앞 세션의 것입니다.\n\n")
 LOST_SESSION_OLDER_MAX = 40000   # 실측 메모는 5천~3만1천 자(2026-12-04) — 보통은 안 잘린다
+# 요약 없이 리셋하는 또 하나의 길 — 자동 리셋의 「메시지 적은 세션」(autoreset 의 stale). 2026-12-05:
+# 문맥 25만을 넘긴 세션도 메시지가 3건 이하면 이 길로 가서, 큰 작업을 한 세션이 메모 없이 지워졌다(Sean 맥 8일 254건 · 문맥 중앙값 28만).
+STALE_RESET_HEAD = "[메시지 적은 세션 자동 리셋 — 요약 없이 최근 대화 원본]"
+STALE_RESET_OLDER_NOTE = ("방금 리셋된 세션이 시작되기 전에 저장된 것이라 낡았을 수 있습니다. 위 최근 대화와 어긋나면 최근 대화가 맞고, "
+                          "여기 적힌 '원본 기록' 파일도 방금 리셋된 세션이 아니라 그 앞 세션의 것입니다.\n\n")
+# 「발췌 + 그 전 메모」 꼴 메모의 머리말 · 층 안내 — 어느 길이 만든 것이든 다음에 같은 방식으로 층을 가른다
+_EXCERPT_MEMO_HEADS = (LOST_SESSION_HEAD, STALE_RESET_HEAD)
+_EXCERPT_MEMO_OLDER_NOTES = (LOST_SESSION_OLDER_NOTE, STALE_RESET_OLDER_NOTE)
 
 
-def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, now: str) -> str:
+def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, now: str,
+                              head: str = LOST_SESSION_HEAD, intro: str = LOST_SESSION_INTRO,
+                              older_note: str = LOST_SESSION_OLDER_NOTE) -> str:
     """세션 기록 파일을 잃고(`No conversation found`) 새 세션으로 넘어갈 때의 인계 메모 본문 — 순수 함수.
+    head · intro · older_note 를 바꿔 요약 없이 리셋하는 다른 길(자동 리셋의 메시지 적은 세션)도 같은 꼴로 쓴다.
     요약을 시킬 세션이 없어 최근 대화 발췌가 전부다. 서버에 남아 있던 메모(잃은 세션이 시작되기 전에 저장된 것)는 버리지 않고
     뒤에 붙인다 — 발췌보다 오래된 결정은 거기에만 있다(2026-12-04 사주 이사: 12-02 결정이 발췌 20건 밖이었다).
     앞 메모도 이 길이 만든 것이면(세션을 거듭 잃은 담당) 그 발췌는 지금 발췌가 대신하고 그 안의 「그 전 메모」 층만 물려받는다 —
@@ -157,47 +170,95 @@ def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, 
     mark = LOST_SESSION_OLDER_MARK.strip()
     # 발췌 안에 표지 줄과 같은 글이 있으면(이 코드를 다루는 대화) 다음에 층을 가를 때 엉뚱한 데서 갈린다 → 표지 모양만 깬다
     conv = conv.replace(mark, mark.replace("## ", "## (인용) ", 1))
-    memo = (f"{LOST_SESSION_HEAD} (저장 {now})\n"
-            "이전 세션의 기록 파일을 찾지 못해 요약 없이 새 세션으로 넘어왔습니다. 아래 발췌보다 앞선 대화는 이 메모에 없으니 "
-            "필요하면 대화 조회 API 로 거슬러 올라가 확인하세요.\n\n"
+    memo = (f"{head} (저장 {now})\n"
+            f"{intro}\n\n"
             f"## 최근 대화 {turns}건 (발췌 — 메시지당 앞 {max_chars:,}자까지, 잘린 메시지는 [잘림] 표시)\n{conv}")
     older = (prev or "").strip()
-    if older.startswith(LOST_SESSION_HEAD):
+    if older.startswith(_EXCERPT_MEMO_HEADS):
         at = older.find(LOST_SESSION_OLDER_MARK)
         older = older[at + len(LOST_SESSION_OLDER_MARK):] if at >= 0 else ""
-        if older.startswith(LOST_SESSION_OLDER_NOTE):
-            older = older[len(LOST_SESSION_OLDER_NOTE):]
+        for note in _EXCERPT_MEMO_OLDER_NOTES:
+            if older.startswith(note):
+                older = older[len(note):]
+                break
         older = older.strip()   # 이미 상한을 거친 층이라 다시 자르지 않는다
     elif len(older) > LOST_SESSION_OLDER_MAX:
         total = len(older)
         older = older[:LOST_SESSION_OLDER_MAX] + f"\n…[잘림: 그 전 메모 {total:,}자 중 앞 {LOST_SESSION_OLDER_MAX:,}자만 표시]"
     if len(older) < 20:
         return memo
-    return f"{memo}{LOST_SESSION_OLDER_MARK}{LOST_SESSION_OLDER_NOTE}{older}"
+    return f"{memo}{LOST_SESSION_OLDER_MARK}{older_note}{older}"
+
+
+def _save_excerpt_memo(project: str, label: str, **compose_kw) -> str:
+    """LLM 호출 없이 최근 대화 발췌(+ 서버에 있던 메모)를 인계 메모로 저장한다. 돌려주는 값:
+    saved · empty(남길 대화가 없다) · failed(최근 대화나 서버의 기존 메모를 못 읽었거나 저장이 안 됐다 — 있던 메모는 그대로).
+    남길 대화가 없거나 기존 메모를 읽지 못하면 아무것도 쓰지 않는다 — 있던 메모를 지우는 것보다 그대로 두는 편이 낫다."""
+    api_key = config.get("api_key", "")
+    if not api_key:
+        return "failed"
+    turns = config.get("session_recent_turns", 20)
+    max_chars = config.get("session_recent_max_chars", 3000)
+    conv = _fetch_recent_conversation(project, limit=turns, max_chars=max_chars, none_on_error=True)
+    if conv is None:
+        logger.warning(f"{label} memo skipped for {project}: could not read the recent conversation")
+        return "failed"
+    if not conv:
+        logger.warning(f"{label} memo skipped for {project}: no recent conversation")
+        return "empty"
+    import urllib.parse
+    res = api_request(api_key, "GET", f"/api/bot/session-summary?project={urllib.parse.quote(project)}", timeout=5)
+    if res is None:
+        logger.warning(f"{label} memo skipped for {project}: could not read the stored memo (kept as is)")
+        return "failed"
+    memo = compose_lost_session_memo(conv, res.get("summary") or "", turns, max_chars,
+                                     datetime.now().strftime("%Y-%m-%d %H:%M"), **compose_kw)
+    return "saved" if _save_session_summary(project, memo) else "failed"
 
 
 def save_lost_session_memo(project: str) -> bool:
     """세션 기록 파일이 없어 새 세션으로 넘어가기 직전에 부른다 — 최근 대화 발췌를 인계 메모로 남긴다.
-    전에는 이 길만 저장 없이 리셋해서 새 세션이 빈손으로(또는 한참 전 메모만 들고) 열렸다.
-    남길 대화가 없거나 서버의 기존 메모를 읽지 못하면 아무것도 쓰지 않는다 — 있던 메모를 지우는 것보다 그대로 두는 편이 낫다."""
-    api_key = config.get("api_key", "")
-    if not api_key:
-        return False
-    turns = config.get("session_recent_turns", 20)
-    max_chars = config.get("session_recent_max_chars", 3000)
-    conv = _fetch_recent_conversation(project, limit=turns, max_chars=max_chars)
-    if not conv:
-        logger.warning(f"Lost-session memo skipped for {project}: no recent conversation")
-        return False
-    import urllib.parse
-    res = api_request(api_key, "GET", f"/api/bot/session-summary?project={urllib.parse.quote(project)}", timeout=5)
-    if res is None:
-        logger.warning(f"Lost-session memo skipped for {project}: could not read the stored memo (kept as is)")
-        return False
-    memo = compose_lost_session_memo(conv, res.get("summary") or "", turns, max_chars,
-                                     datetime.now().strftime("%Y-%m-%d %H:%M"))
-    _save_session_summary(project, memo)
-    return True
+    전에는 이 길만 저장 없이 리셋해서 새 세션이 빈손으로(또는 한참 전 메모만 들고) 열렸다."""
+    return _save_excerpt_memo(project, "Lost-session") == "saved"
+
+
+def main_session_project(key: str) -> str | None:
+    """세션 키 → 담당 키. 본 세션(`<루트>:default` · `branch:N:default`)만 — 팀원 · 칸반 · 데모 · 세션 매니저 키는 None.
+    인계 메모를 읽고 쓰는 것은 본 세션뿐이다(다른 키로 쓰면 본 세션 메모를 덮거나 헛쓰기)."""
+    if not key.endswith(":default"):
+        return None
+    project = key[: -len(":default")]
+    if not project or project == SESSION_MANAGER_PROJECT or project.startswith("demo_"):
+        return None
+    if ":" in project:
+        head, _, tail = project.partition(":")
+        if head != "branch" or not tail.isdigit():
+            return None
+    return project
+
+
+def stale_reset_intro(message_count: int, reason: str, transcript: str = "") -> str:
+    """요약 없이 리셋된 세션의 인계 메모 머리 안내 — 순수 함수."""
+    text = (f"이전 세션은 메시지가 {message_count}건뿐이라 AI 요약 없이 자동 리셋됐습니다({reason}). "
+            "그 세션에서 오간 대화는 아래 최근 대화의 뒤쪽에 있습니다. 다만 답변은 메시지마다 앞부분만 남았고 도구 작업의 세부는 없으니, "
+            "이어서 할 일이 그 세션의 작업에 기대면 `docs/` 의 해당 문서나 아래 대화 파일에서 확인하세요.")
+    if transcript:
+        text += f"\n방금 리셋된 세션의 대화 파일: `{transcript}` (크므로 Read 말고 Grep)"
+    return text
+
+
+def save_stale_reset_memo(key: str, session_id: str, message_count: int, reason: str, seat_dir: str | None = None) -> str:
+    """자동 리셋이 「메시지 적은 세션」을 요약 없이 리셋하기 직전에 부른다 — 최근 대화 발췌를 인계 메모로 남긴다(LLM 호출 0).
+    메시지가 적어도 문맥이 25만을 넘긴 세션은 큰 작업을 한 세션이다. 전에는 메모를 갱신하지 않아 새 세션이 그 앞 세션의 메모만 들고 열렸다
+    (2026-12-05 peter-voice: 문맥 33만~36만 세션이 하루 네 번 그렇게 지워져 같은 메모가 세 번 주입됐다).
+    메시지 3건 이하의 대화는 최근 20건 발췌 안에 다 들어온다. 돌려주는 값: saved · empty · failed · skip(메모를 읽지 않는 세션 키)."""
+    project = main_session_project(key)
+    if not project:
+        return "skip"
+    transcript = _session_transcript_path(session_id, seat_dir or None) if session_id else ""
+    return _save_excerpt_memo(project, "Stale-reset", head=STALE_RESET_HEAD,
+                              intro=stale_reset_intro(message_count, reason, transcript),
+                              older_note=STALE_RESET_OLDER_NOTE)
 
 
 def _session_transcript_path(session_id: str, config_dir: str | None = None) -> str:

@@ -38,13 +38,13 @@ from pathlib import Path
 
 import daemon.globals as g
 from daemon.globals import (
-    SESSION_MANAGER_PROJECT, DAEMON_DIR, config, sessions_lock, shutdown_event, logger,
+    DAEMON_DIR, config, sessions_lock, shutdown_event, logger,
     project_locks, project_locks_lock,
 )
 from daemon.autoreset import session_context_tokens
 from daemon.limits import resolve_account_name, seat_config_dir, account_cooldown_notice
 from daemon.queue import load_queue
-from daemon.sessions import save_session_context, reset_session
+from daemon.sessions import save_session_context, reset_session, main_session_project
 
 DEFAULTS = {"enabled": False, "projects": [], "include_branches": False, "idle_min": 50, "max_idle_min": 58,
             "min_context_tokens": 150000, "tick_sec": 120, "max_per_tick": 3, "retro": True}
@@ -107,16 +107,7 @@ def live_settings() -> dict:
 
 def project_of(key: str) -> str | None:
     """세션 키 → 담당 키. 본 세션(`<루트>:default` · `branch:N:default`)만 다룬다 — 팀원 · 칸반 · 데모 · 세션 매니저 키는 None."""
-    if not key.endswith(":default"):
-        return None
-    project = key[: -len(":default")]
-    if not project or project == SESSION_MANAGER_PROJECT or project.startswith("demo_"):
-        return None
-    if ":" in project:
-        head, _, tail = project.partition(":")
-        if head != "branch" or not tail.isdigit():
-            return None
-    return project
+    return main_session_project(key)
 
 
 def idle_minutes(sess: dict, now: float) -> float | None:
@@ -259,7 +250,9 @@ def compact_one(c: dict, st: dict) -> str:
                                f"— skipping this project until the daemon restarts")
         row = {"ts": datetime.now().isoformat(timespec="seconds"), "project": project, "idle_min": round(idle, 1), "context": ctx,
                "secs": secs, "kind": out.get("kind"), "cache_read": read, "cache_write": write, "warm": warm if measured else None,
-               "turns": out.get("turns"), "cost_usd": out.get("cost")}
+               # CLI result 의 total_cost_usd 는 `--resume` 으로 이어받은 **세션의 누적값**이다(요약 호출 한 번의 값이 아니다 —
+               # 12/05 실측: 30초 요약인데 peter-voice 6.5 · coo 29.0, 전사 전체 토큰 합과 비례). 요약 호출의 크기는 cache_read/write 로 본다.
+               "turns": out.get("turns"), "session_cost_usd": out.get("cost")}
         if saved and out.get("kind") == "summary":
             with sessions_lock:
                 same = (g.sessions.get(key) or {}).get("session_id") == sid

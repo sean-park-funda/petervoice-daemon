@@ -309,21 +309,25 @@ def clear_stop_requested(user_id: int):
     api_request(api_key, "PATCH", "/api/bot/status", body={"stop_requested": False, "stop_requested_at": None, "stop_project": None}, timeout=5)
 
 
-def _fetch_recent_conversation(project: str, limit: int = 10, max_chars: int = 500) -> str:
+def _fetch_recent_conversation(project: str, limit: int = 10, max_chars: int = 500, none_on_error: bool = False) -> str | None:
     """Fetch recent messages for a project to provide context.
 
     메시지당 max_chars 자만 남긴다. 잘린 메시지는 몇 자 중 몇 자가 남았는지 표시해서,
     이 텍스트를 읽는 모델이 '...' 뒤를 추측으로 채우지 않게 한다 (티켓 #29, 2026-10-08:
     리셋 인계 요약이 500자에서 잘린 시나리오 표의 뒷부분을 지어내 '확정'으로 넘김).
+    none_on_error=True 면 조회 실패(서버 무응답 · 응답에 messages 없음)는 None, 대화가 정말 없으면 "" —
+    「못 읽었다」를 「남길 대화가 없다」로 보고 메모 없이 리셋하지 않게(2026-12-05). 기본은 둘 다 "".
     """
     api_key = config.get("api_key", "")
     if not api_key:
-        return ""
+        return None if none_on_error else ""
     import urllib.parse
     result = api_request(api_key, "GET",
                          f"/api/bot/conversation?project={urllib.parse.quote(project)}&limit={limit}",
                          timeout=10)
-    if not result or not result.get("messages"):
+    if not isinstance(result, dict) or "messages" not in result:
+        return None if none_on_error else ""
+    if not result.get("messages"):
         return ""
     from daemon.encryption import decrypt_message
     rows = result["messages"]

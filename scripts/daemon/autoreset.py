@@ -12,9 +12,18 @@
   맥락 보존 우선: 컨텍스트 저장이 성공했을 때만 리셋(실패 시 다음 주기 재시도).
 
 스탬피드 방지:
-  상한은 '처리 개수'가 아니라 'LLM 요약 호출 수'로 건다. 요약할 내용이 없는 스테일
-  세션(메시지 <= stale 임계)은 요약을 건너뛰고 바로 리셋 → 상한을 소비하지 않는다.
+  상한은 '처리 개수'가 아니라 'LLM 요약 호출 수'로 건다. 메시지가 적은 스테일
+  세션(메시지 <= stale 임계)은 LLM 요약을 건너뛰고 리셋 → 상한을 소비하지 않는다.
   최초 배포 시 기존 적체가 한꺼번에 잡히는 것을 막으면서도 적체가 빠르게 빠진다.
+
+스테일 세션도 메모는 남긴다 (2026-12-05):
+  「메시지가 적다 = 요약할 내용이 없다」가 아니다. 문맥 기준(2026-10-31)이 들어온 뒤로 메시지 1~3건에 문맥 25만을 넘긴
+  세션(긴 턴 한두 번 = 큰 작업)이 이 길로 가서 인계 메모 없이 지워졌다 — Sean 맥 8일 254건 · 문맥 중앙값 28만,
+  peter-voice 는 12/05 하루 네 번(새 세션 셋이 같은 옛 메모를 받았다).
+  LLM 요약 대신 최근 대화 발췌(+ 서버에 있던 메모)를 메모로 저장한다(sessions.save_stale_reset_memo — 호출 0).
+  메시지 3건 이하의 대화는 최근 20건 발췌 안에 다 들어온다. 저장이 실패하면 LLM 요약 길과 같이 다음 사이클로 미룬다
+  (session_summary_max_failures 번까지 · 횟수는 따로 센다). 프로젝트 잠금을 쥐고 하고(턴 · 쉼 요약이 도는 담당은 다음 사이클),
+  수집 뒤에 세션이 바뀌었으면 건드리지 않는다. config `session_stale_memo: false` 로 끄면 메모만 안 남긴다(재시작 뒤 적용).
 
 config:
   session_auto_reset: {"enabled": true, "interval_hours": 2}
@@ -37,8 +46,9 @@ import json
 import daemon.globals as g
 from daemon.globals import (
     SESSION_MANAGER_PROJECT, config, sessions_lock, shutdown_event, logger,
+    project_locks, project_locks_lock,
 )
-from daemon.sessions import save_session_context, reset_session
+from daemon.sessions import save_session_context, reset_session, save_stale_reset_memo
 
 # 세션 키 → 연속 컨텍스트 저장 실패 횟수 (데몬 수명 동안)
 _save_failures: dict[str, int] = {}
@@ -170,12 +180,57 @@ def collect_sessions_info() -> list[dict]:
         infos.append({
             "project": project,
             "key": key,
+            "session_id": sid,
+            "seat_dir": sess.get("seat_dir") or "",
             "message_count": sess.get("message_count", 0),
             "lifetime_hours": round(lifetime_h, 1),
             "jsonl_mb": session_jsonl_mb(sid),
             "context_tokens": session_context_tokens(sid),
         })
     return infos
+
+
+def _project_lock(project: str) -> threading.Lock:
+    with project_locks_lock:   # 워커의 _get_project_lock 과 같은 사전 · 같은 잠금
+        if project not in project_locks:
+            project_locks[project] = threading.Lock()
+        return project_locks[project]
+
+
+def reset_stale_session(info: dict, reason: str, max_failures) -> tuple[str, str]:
+    """메시지 적은 세션 하나를 (최근 대화 발췌를 메모로 남기고) 리셋한다. 돌려주는 값 (결과, 메모):
+    결과 = reset · busy(턴이나 쉼 요약이 돌고 있다) · moved(수집 뒤에 세션이 바뀌었다) · deferred(메모 저장 실패 — 다음 사이클에 다시).
+    프로젝트 잠금을 쥐고 한다 — 잠금 없이 하면 쉼 요약이 방금 저장한 LLM 요약을 이 길의 「읽고 → 고쳐 쓰기」가 덮을 수 있고,
+    도는 턴 밑에서 한 리셋은 턴이 끝나며 세션을 다시 적어 어차피 무효가 된다."""
+    project, key = info["project"], info["key"]
+    lock = _project_lock(project)
+    if not lock.acquire(blocking=False):
+        return "busy", "off"
+    try:
+        with sessions_lock:
+            cur = dict(g.sessions.get(key) or {})
+        if cur.get("session_id", "") != info.get("session_id", "") or cur.get("message_count", 0) != info["message_count"]:
+            return "moved", "off"
+        memo, fkey = "off", f"stale:{key}"   # LLM 요약 길의 실패 횟수와 섞이지 않게 따로 센다
+        if info["message_count"] > 0 and config.get("session_stale_memo", True) is not False:
+            try:
+                memo = save_stale_reset_memo(key, info.get("session_id", ""), info["message_count"], reason,
+                                             seat_dir=info.get("seat_dir") or None)
+            except Exception as e:  # noqa: BLE001
+                memo = "failed"
+                logger.error(f"[auto-reset] stale memo failed for {project}: {e!r}")
+        if memo == "failed":
+            _save_failures[fkey] = _save_failures.get(fkey, 0) + 1
+            if not (max_failures and max_failures > 0 and _save_failures[fkey] >= max_failures):
+                logger.warning(f"[auto-reset] skipped {project} — stale memo not saved ({_save_failures[fkey]}/{max_failures}); "
+                               f"keeping session, will retry next cycle")
+                return "deferred", memo
+            logger.warning(f"[auto-reset] {project} — stale memo failed {_save_failures[fkey]}x in a row; reset without a memo")
+        _save_failures.pop(fkey, None)
+        reset_session(project, reason=f"auto-reset stale ({reason}, {info['message_count']}msg, memo {memo})", key_override=key)
+        return "reset", memo
+    finally:
+        lock.release()
 
 
 def auto_reset_oversized_sessions(infos: list[dict]) -> dict:
@@ -191,7 +246,7 @@ def auto_reset_oversized_sessions(infos: list[dict]) -> dict:
         if reasons:
             candidates.append((info, "; ".join(reasons)))
 
-    stats = {"oversized": len(candidates), "reset": 0, "summarized": 0, "stale": 0, "deferred": 0, "gave_up": 0}
+    stats = {"oversized": len(candidates), "reset": 0, "summarized": 0, "stale": 0, "stale_memo": 0, "deferred": 0, "gave_up": 0}
     if not candidates:
         return stats
 
@@ -210,11 +265,17 @@ def auto_reset_oversized_sessions(infos: list[dict]) -> dict:
             continue  # 요약 상한 소진 → 다음 사이클 (스테일은 계속 처리)
 
         if is_stale:
-            # 대화가 거의 없는 세션: 요약 생략(비용 0)하고 리셋만.
-            reset_session(project, reason=f"auto-reset stale ({reason}, {info['message_count']}msg)",
-                          key_override=key)
-            stats["stale"] += 1
-            stats["reset"] += 1
+            # 메시지가 적은 세션: LLM 요약은 생략하되(비용 0), 대화가 한 번이라도 있었으면 최근 대화 발췌를 메모로 남기고 리셋한다.
+            res, memo = reset_stale_session(info, reason, max_failures)
+            if res == "reset":
+                stats["stale"] += 1
+                stats["reset"] += 1
+                if memo == "saved":
+                    stats["stale_memo"] += 1
+            else:
+                stats["deferred"] += 1
+                if res != "deferred":   # deferred 는 안에서 이미 경고를 남겼다
+                    logger.info(f"[auto-reset] skipped {project} — {'a turn or a summary is running' if res == 'busy' else 'session changed since the scan'}; next cycle")
             continue
 
         logger.info(f"[auto-reset] {project} ({reason}) — saving context first")
@@ -252,7 +313,8 @@ def auto_reset_oversized_sessions(infos: list[dict]) -> dict:
 
     logger.info(
         f"[auto-reset] cycle done: reset {stats['reset']} "
-        f"(summarized {stats['summarized']}, stale-no-summary {stats['stale']}, gave-up {stats['gave_up']}), "
+        f"(summarized {stats['summarized']}, stale-no-summary {stats['stale']} of which excerpt memo {stats['stale_memo']}, "
+        f"gave-up {stats['gave_up']}), "
         f"deferred {stats['deferred']}"
     )
     return stats

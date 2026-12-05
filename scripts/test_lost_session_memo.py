@@ -89,8 +89,9 @@ check("표지 인용 — 다시 잃어도 요약 층만 물려받는다", t2.end
 state = {"conv": CONV, "get": {"summary": PREV}, "fetch_args": None, "gets": [], "saved": []}
 
 
-def fake_conv(project, limit=10, max_chars=500):
+def fake_conv(project, limit=10, max_chars=500, none_on_error=False):
     state["fetch_args"] = (project, limit, max_chars)
+    state["none_on_error"] = none_on_error
     return state["conv"]
 
 
@@ -101,7 +102,16 @@ def fake_api(api_key, method, path, body=None, timeout=30):
 
 ss._fetch_recent_conversation = fake_conv
 ss.api_request = fake_api
-ss._save_session_summary = lambda project, summary: state["saved"].append((project, summary))
+state["save_ok"] = True
+
+
+def fake_save(project, summary):
+    if state["save_ok"]:
+        state["saved"].append((project, summary))
+    return state["save_ok"]
+
+
+ss._save_session_summary = fake_save
 
 
 class _Log:
@@ -154,6 +164,101 @@ ss.config["session_recent_turns"] = 8
 ss.config["session_recent_max_chars"] = 1200
 run()
 check("config 의 발췌 크기를 따른다", state["fetch_args"] == ("branch:1480", 8, 1200) and "## 최근 대화 8건 (발췌 — 메시지당 앞 1,200자까지" in state["saved"][0][1])
+
+state["save_ok"] = False
+ok = run()
+check("서버 저장이 실패하면 False(저장됐다고 하지 않는다)", ok is False and not state["saved"])
+state["save_ok"] = True
+ss.config.pop("session_recent_turns", None)
+ss.config.pop("session_recent_max_chars", None)
+
+# ── 요약 없이 리셋하는 또 하나의 길: 자동 리셋의 「메시지 적은 세션」(2026-12-05)
+SHEAD = ss.STALE_RESET_HEAD
+intro = ss.stale_reset_intro(2, "context 357k>=250k", "/x/sid.jsonl")
+check("스테일 안내 — 메시지 수 · 사유 · 대화 파일", "메시지가 2건뿐" in intro and "context 357k>=250k" in intro and "`/x/sid.jsonl`" in intro)
+check("스테일 안내 — 대화 파일을 모르면 그 줄이 없다", "방금 리셋된 세션의 대화 파일" not in ss.stale_reset_intro(1, "lifetime 49.0h>=48h")
+      and "방금 리셋된 세션의 대화 파일: `/x/sid.jsonl`" in intro)
+sm = ss.compose_lost_session_memo(CONV, PREV, 20, 3000, NOW, head=SHEAD, intro=intro, older_note=ss.STALE_RESET_OLDER_NOTE)
+check("스테일 메모 — 제 머리말로 시작하고 분실 머리말 · 분실 안내는 없다",
+      sm.startswith(f"{SHEAD} (저장 {NOW})\n{intro}\n\n## 최근 대화 20건") and HEAD not in sm and "기록 파일을 찾지 못해" not in sm, sm[:160])
+check("스테일 메모 — 발췌 뒤에 그 전 메모(낡았을 수 있음 안내 포함)", sm.index(CONV) < sm.index(OLDER) and sm.endswith(PREV)
+      and ss.STALE_RESET_OLDER_NOTE.strip() in sm and ss.LOST_SESSION_OLDER_NOTE.strip() not in sm)
+# 두 길이 번갈아 와도 층은 하나 — 가장 오래된 요약 층만 물려받는다
+mix1 = ss.compose_lost_session_memo("[유저] 분실 뒤 발췌", sm, 20, 3000, NOW)
+check("스테일 → 분실: 요약 층만 물려받는다", mix1.startswith(HEAD) and mix1.endswith(PREV) and mix1.count(OLDER) == 1
+      and CONV not in mix1 and SHEAD not in mix1 and ss.STALE_RESET_OLDER_NOTE.strip() not in mix1, mix1[-200:])
+mix2 = ss.compose_lost_session_memo("[유저] 스테일 뒤 발췌", mix1, 20, 3000, NOW, head=SHEAD, intro=intro, older_note=ss.STALE_RESET_OLDER_NOTE)
+check("분실 → 스테일: 요약 층만 물려받는다", mix2.startswith(SHEAD) and mix2.endswith(PREV) and mix2.count(OLDER) == 1
+      and "분실 뒤 발췌" not in mix2 and ss.LOST_SESSION_OLDER_NOTE.strip() not in mix2, mix2[-200:])
+chain = PREV
+for i in range(4):
+    chain = ss.compose_lost_session_memo(f"[유저] 회차<{i}>", chain, 20, 3000, NOW, head=SHEAD, intro=intro, older_note=ss.STALE_RESET_OLDER_NOTE)
+check("스테일 리셋이 이어져도 길이가 자라지 않는다", chain.endswith(PREV) and chain.count(OLDER) == 1 and "<3>" in chain and "<2>" not in chain)
+
+mp = ss.main_session_project
+check("본 세션 키만 담당으로 본다", mp("coo:default") == "coo" and mp("branch:1253:default") == "branch:1253")
+check("팀원 · 칸반 · 데모 · 세션 매니저 · 이상한 키는 None",
+      [mp(k) for k in ("coo:u7:main", "coo:u7:branch-12", "kanban:55:default", "demo_ab:default", "session-manager:default", ":default", "branch:x:default", "coo")] == [None] * 8,
+      [mp(k) for k in ("coo:u7:main", "coo:u7:branch-12", "kanban:55:default", "demo_ab:default", "session-manager:default", ":default", "branch:x:default", "coo")])
+
+ss._session_transcript_path = lambda sid, config_dir=None: f"{config_dir or '/home'}/projects/p/{sid}.jsonl"
+
+
+def run_stale(key="branch:1480:default", sid="sid9", n=2, reason="context 300k>=250k", seat=None):
+    state["gets"].clear()
+    state["saved"].clear()
+    return ss.save_stale_reset_memo(key, sid, n, reason, seat_dir=seat)
+
+
+state.update(conv=CONV, get={"summary": PREV})
+res = run_stale(seat="/seats/a")
+check("스테일 저장 — saved · 브랜치 키로 한 번", res == "saved" and len(state["saved"]) == 1 and state["saved"][0][0] == "branch:1480", (res, state["saved"]))
+check("스테일 저장 — 발췌는 인계 메모와 같은 크기", state["fetch_args"] == ("branch:1480", 20, 3000), str(state["fetch_args"]))
+if state["saved"]:
+    memo = state["saved"][0][1]
+    check("스테일 저장 — 머리말 · 사유 · 자리 폴더의 대화 파일 · 그 전 메모", memo.startswith(SHEAD) and "context 300k>=250k" in memo
+          and "`/seats/a/projects/p/sid9.jsonl`" in memo and CONV in memo and memo.endswith(PREV), memo[:300])
+for bad in ("coo:u7:main", "kanban:55:default", "demo_ab:default", "session-manager:default"):
+    res = run_stale(key=bad)
+    check(f"스테일 저장 — 메모를 읽지 않는 키({bad})는 서버에 닿지 않는다", res == "skip" and not state["saved"] and not state["gets"])
+state["get"] = None
+check("스테일 저장 — 기존 메모를 못 읽으면 failed(있던 메모 보존)", run_stale() == "failed" and not state["saved"])
+state["get"] = {"summary": PREV}
+state["save_ok"] = False
+check("스테일 저장 — 서버 저장 실패는 failed", run_stale() == "failed" and not state["saved"])
+state["save_ok"] = True
+state["conv"] = ""
+check("스테일 저장 — 남길 대화가 없으면 empty", run_stale() == "empty" and not state["saved"] and not state["gets"])
+state["conv"] = None   # 조회 실패(서버 무응답)
+check("스테일 저장 — 최근 대화를 못 읽으면 failed(대화 없음으로 보지 않는다)", run_stale() == "failed" and not state["saved"] and not state["gets"]
+      and state["none_on_error"] is True)
+check("분실 저장 — 최근 대화를 못 읽으면 False", run() is False and not state["saved"])
+state["conv"] = CONV
+res = run_stale(sid="")
+check("스테일 저장 — 세션 id 를 몰라도 저장한다(대화 파일 줄만 없다)", res == "saved" and "방금 리셋된 세션의 대화 파일" not in state["saved"][0][1])
+
+# ── _fetch_recent_conversation: none_on_error 일 때만 「못 읽음」(None)과 「대화 없음」("")을 가른다
+from daemon import supabase as sb  # noqa: E402
+
+_sb_keep = (sb.api_request, sb.config.get("api_key"))
+sb.config["api_key"] = "k"
+try:
+    for label, resp, want_default, want_strict in (
+            ("서버 무응답", None, "", None), ("messages 없는 응답", {"error": "x"}, "", None),
+            ("빈 대화", {"messages": []}, "", ""), ("목록 아닌 응답", ["x"], "", None)):
+        sb.api_request = lambda *a, _r=resp, **k: _r
+        check(f"최근 대화 조회 — {label}: 기본은 \"\"", sb._fetch_recent_conversation("p") == want_default)
+        check(f"최근 대화 조회 — {label}: none_on_error", sb._fetch_recent_conversation("p", none_on_error=True) == want_strict,
+              repr(sb._fetch_recent_conversation("p", none_on_error=True)))
+    sb.config["api_key"] = ""
+    check("최근 대화 조회 — api_key 없음: 기본 \"\" · none_on_error None",
+          sb._fetch_recent_conversation("p") == "" and sb._fetch_recent_conversation("p", none_on_error=True) is None)
+finally:
+    sb.api_request = _sb_keep[0]
+    if _sb_keep[1] is None:
+        sb.config.pop("api_key", None)
+    else:
+        sb.config["api_key"] = _sb_keep[1]
 
 # ── _run_claude 의 세션 못 찾음 길(소스 검사): 저장 → 리셋 순서, 본 세션 키일 때만, 저장 실패가 재시도를 막지 않는다
 src = (ROOT / "daemon" / "claude_runner.py").read_text(encoding="utf-8")
