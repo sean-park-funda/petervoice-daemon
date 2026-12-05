@@ -561,5 +561,14 @@ curl -s -X POST "$API_URL/api/kanban" -H "X-Api-Key: $API_KEY" -H "Content-Type:
   기본값 없이 열려 있는 옛 카드는 담당이 채운다: `PATCH $API_URL/api/kanban/<id>` body `{"meta":{"decision":{"default":"<선택지 중 하나>","default_after":"YYYY-MM-DD"}}}` — `meta.decision` 은 한 단계 부분 갱신이라 question·options 가 남는다(보류 선택지를 새로 넣으려면 `options` 전체를 함께). 합친 결과가 모양에 맞지 않으면 400.
 - **같은 질문은 한 장만**: 제목이 같은 열린 카드가 있으면 API 가 그 카드를 돌려준다(`existing: true`). 담당(세션)당 열린 결정 카드 **3장까지**(429 `decision_cap`). 일이 막히는 결정만 올린다.
 - 칸반을 끈 프로젝트에서도 결정 카드는 만들어진다.
-- 답이 오면(카드 또는 채팅) 카드를 닫는다: `PATCH $API_URL/api/kanban/<id>/status {"status":"done"}`. `default_after` 가 지났는데 답이 없으면 기본값으로 진행하고 같은 방법으로 닫는다. 유저가 카드에서 「기본값 끄기」를 누르면 `meta.decision.default` 가 비워지므로 계속 기다린다.
+- 답이 오면 카드를 닫는다. 결정함에서 누른 답은 서버가 닫는다. **채팅으로 받은 답은 그 답을 넣어 닫는다**: `PATCH $API_URL/api/kanban/<id>/status {"status":"done","answer":"<받은 답 한 줄>"}`. `default_after` 가 지났는데 답이 없으면 기본값으로 진행하고 `{"status":"done"}` 만 보내 닫는다. 유저가 카드에서 「기본값 끄기」를 누르면 `meta.decision.default` 가 비워지므로 계속 기다린다.
+- **닫힌 카드의 답 기록 (2026-12-06)** — 누가 · 언제 · 어떻게 정했나가 `meta.decision.answer = {option, at, via}` 로 남는다. `at` 은 서버 시각이다.
+  | `via` | 뜻 | 누가 채우나 |
+  |---|---|---|
+  | `inbox` | 유저가 결정함에서 누름(또는 글로 답함) | `POST /api/decisions/<id>` |
+  | `chat` | 유저가 채팅으로 답했고 담당이 `answer` 와 함께 닫음 | 위 닫기 호출 |
+  | `default` | 답 없이 닫았고 적용일이 지남(기본값 적용) | 위 닫기 호출 — 서버가 기본값을 채운다 |
+  - 적용일 전에 `answer` 없이 닫으면 기록하지 않는다(서버가 알 수 없는 것은 지어내지 않는다). 적용일 뒤에 보낸 `answer` 가 기본값과 글자까지 같으면 `default` 로 남는다. 본문에 `"via":"chat"` 또는 `"default"` 를 밝히면 그 값을 쓴다(담당의 자기 신고).
+  - 이미 답이 있으면(결정함 답 · 담당이 먼저 적어 둔 답) 덮어쓰지 않는다. 화면에서 사람이 카드를 옮겨 닫은 것(쿠키 호출)은 추정하지 않는다. `answer` · `via` 가 이상한 값이어도 닫기는 된다.
+  - 전: 닫힌 282장 중 기록 28장(결정함 25 · 기본값 3 · 채팅 0), 담당이 문자열로 써 넣어 누가 · 언제가 없는 답 21장(evolution 12/06 측정). 코드 `lib/decisions.ts closingDecisionAnswer`, 웹 `6f37564`.
 - 열린 카드 보기: `GET $API_URL/api/decisions` (내 전 프로젝트, 오래된 순). 유저가 결정함에서 「삭제」를 누르면(`DELETE /api/decisions/<카드id>`, 2026-10-28) 답 없이 카드만 사라진다 — 담당에게 메시지는 가지 않으니, 열린 카드가 없어졌으면 「답하지 않기로 함」으로 보고 같은 질문을 다시 올리지 않는다. 손이 필요한 일(인증번호·결제)은 이 카드가 아니라 「[손 필요] 카톡 알림」이다.
