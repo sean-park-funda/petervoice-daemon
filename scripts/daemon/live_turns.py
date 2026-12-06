@@ -296,7 +296,7 @@ MIN_CLI_VERSION = (2, 1, 332)
 CLI_TTL_KNOWN = 600      # 판을 안 뒤 다시 보는 간격(초) — 업데이터가 도는 중에 판이 바뀔 수 있다
 CLI_TTL_UNKNOWN = 60     # 못 알아냈을 때(과부하 · 설치 중)는 더 자주 다시 본다
 
-_cli = {"at": 0.0, "ok": False, "ver": None, "busy": False, "known": False}
+_cli = {"at": 0.0, "ok": False, "ver": None, "busy": False, "known": False, "warned": False}
 _cli_lock = threading.Lock()
 
 
@@ -338,6 +338,13 @@ def _refresh_cli(log=None):
         _cli["at"] = time.time() if ver is not None else time.time() - CLI_TTL_KNOWN + CLI_TTL_UNKNOWN
         _cli["busy"] = False
         now = (_cli["known"], _cli["ok"], _cli["ver"])
+        warn_unknown = ver is None and not _cli["known"] and not _cli["warned"]
+        if warn_unknown:
+            _cli["warned"] = True
+    if log and warn_unknown:
+        # 한 번도 판을 못 알아낸 맥 — 조용히 꺼진 채 두지 않는다(「왜 안 켜졌나」를 로그로 가를 수 있게, 한 번만)
+        log.warning(f"[live] mid-turn input off for now — could not read the Claude CLI version "
+                    f"(retrying every {CLI_TTL_UNKNOWN}s; messages wait for the next turn)")
     if log and now != was and now[0]:
         v = ".".join(str(x) for x in now[2])
         need = ".".join(str(x) for x in MIN_CLI_VERSION)
@@ -360,7 +367,11 @@ def cli_ready(log=_logger, wait: bool = False) -> bool:
     if wait:
         _refresh_cli(log)
     else:
-        threading.Thread(target=_refresh_cli, args=(log,), daemon=True, name="live-cli-version").start()
+        try:
+            threading.Thread(target=_refresh_cli, args=(log,), daemon=True, name="live-cli-version").start()
+        except Exception:  # noqa: BLE001 — 스레드를 못 띄웠다(한도 등). 확인 중 표시를 풀어 다음 호출이 다시 시도하게 한다
+            with _cli_lock:
+                _cli["busy"] = False
     with _cli_lock:
         return _cli["ok"]
 

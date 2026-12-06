@@ -811,7 +811,9 @@ def _run_claude(
                                 f"({','.join('#' + str(i) for i in live_turns.entry_ids(_read))})")
                     live_turns.post_state(_rids, "read", project)
                     if not _read.get("auto_only"):
-                        _timeout_base = time.time()   # 사람 글 — 새 턴이었다면 받았을 시간을 준다(자동 메시지는 그대로)
+                        # 사람 글 — 새 턴이었다면 받았을 시간을 준다(자동 메시지는 그대로). 앞에서 도구를 썼으면
+                        # last_tool_time 이 남아 도구 있는 쪽 제한(더 긴 쪽)을 받는다 — 잘리는 쪽이 아니라 그대로 둔다
+                        _timeout_base = time.time()
                 continue
 
             if etype == "system" and "session_id" in event:

@@ -129,7 +129,18 @@ check("같이 온 것이 없으면 구분선도 없다", live_turns.RIDER_HEADER
 
 
 def _reset_cli():
-    live_turns._cli.update(at=0.0, ok=False, ver=None, busy=False, known=False)
+    live_turns._cli.update(at=0.0, ok=False, ver=None, busy=False, known=False, warned=False)
+
+
+class _Log:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, m):
+        self.lines.append(("info", m))
+
+    def warning(self, m):
+        self.lines.append(("warning", m))
 
 
 # 기본 켜짐(2026-12-06) — 설정이 없으면 CLI 판을 보고 켠다. 시험은 실제 claude 를 띄우지 않는다(_probe 를 갈아 끼운다).
@@ -186,6 +197,38 @@ _second_while_busy = live_turns.cli_ready()
 time.sleep(0.6)
 check("부르는 쪽을 막지 않는다 — 처음엔 꺼짐으로 답하고 뒤에서 확인해 켠다",
       _first is False and _took < 0.1 and _second_while_busy is False and live_turns.cli_ready() is True)
+_reset_cli()
+live_turns._probe = lambda: None
+_lg = _Log()
+live_turns.cli_ready(log=_lg, wait=True)
+live_turns._cli["at"] = 0.0
+live_turns.cli_ready(log=_lg, wait=True)
+check("판을 한 번도 못 알아낸 맥은 경고를 한 번만 남긴다(조용히 꺼져 있지 않게)",
+      [k for k, _ in _lg.lines] == ["warning"] and "could not read" in _lg.lines[0][1])
+live_turns._cli["at"] = 0.0
+live_turns._probe = lambda: (2, 1, 337)
+live_turns.cli_ready(log=_lg, wait=True)
+live_turns._cli["at"] = 0.0
+live_turns.cli_ready(log=_lg, wait=True)
+check("켜지면 한 줄 남기고 같은 상태로는 다시 안 남긴다",
+      [k for k, _ in _lg.lines] == ["warning", "info"] and "on by default" in _lg.lines[1][1])
+_reset_cli()
+_real_thread = live_turns.threading.Thread
+
+
+class _NoThread:
+    def __init__(self, *a, **k):
+        pass
+
+    def start(self):
+        raise RuntimeError("can't start new thread")
+
+
+live_turns.threading.Thread = _NoThread
+_r1 = live_turns.cli_ready()
+live_turns.threading.Thread = _real_thread
+check("확인 스레드를 못 띄워도 예외가 새지 않고 다음 호출이 다시 시도한다",
+      _r1 is False and live_turns._cli["busy"] is False)
 _reset_cli()
 live_turns._probe = lambda: None    # 뒤 시험이 실제 claude 를 띄우지 않게
 check("설정도 없고 판도 모르면 안 쓴다", not live_turns.enabled({}))
