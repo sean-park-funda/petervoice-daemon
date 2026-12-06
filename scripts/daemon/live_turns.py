@@ -23,10 +23,13 @@ LiveTurn = 한 프로세스의 입력 창구.
 """
 
 import json
+import logging
 import queue
 import threading
 import time
 import uuid as _uuid
+
+_logger = logging.getLogger("claude-daemon")
 
 _CLOSE = object()
 
@@ -285,9 +288,93 @@ def entry_ids(entry: dict) -> list:
     return out
 
 
+# ── 기본 켜짐 + CLI 판 확인 (2026-12-06 Sean 「설치형에다가 다 기본으로 넣어 줘 · 켜는 것도 기본으로」) ──
+# 스트리밍 입력의 약속(메시지마다 uuid 되돌림 · 중단 뒤 줄 선 메시지 이어 돌기 · 입력을 닫아도 줄 선 메시지 처리)은
+# CLI 2.1.332 에서 실험하고 2.1.332~337 로 운영하며 확인했다. 그보다 낮은 판은 확인한 적이 없어 켜지 않는다(예전처럼 다음 턴).
+# 고객 맥의 CLI 는 업데이터가 최신으로 올리지만, 멈춘 맥이 있어도 턴이 깨지지 않게 하는 장치다.
+MIN_CLI_VERSION = (2, 1, 332)
+CLI_TTL_KNOWN = 600      # 판을 안 뒤 다시 보는 간격(초) — 업데이터가 도는 중에 판이 바뀔 수 있다
+CLI_TTL_UNKNOWN = 60     # 못 알아냈을 때(과부하 · 설치 중)는 더 자주 다시 본다
+
+_cli = {"at": 0.0, "ok": False, "ver": None, "busy": False, "known": False}
+_cli_lock = threading.Lock()
+
+
+def parse_cli_version(text) -> tuple | None:
+    """`claude --version` 출력("2.1.337 (Claude Code)")에서 (2, 1, 337). 못 읽으면 None."""
+    import re
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _probe_cli_version() -> tuple | None:
+    """설치된 claude 의 판. 실행이 안 되거나 제시간에 답이 없으면 None(모름)."""
+    import subprocess
+    try:
+        import daemon.globals as g
+        cmd = g.CLAUDE_CMD
+    except Exception:  # noqa: BLE001 — 데몬 밖(시험 · 도구)에서 불렸다
+        cmd = "claude"
+    try:
+        r = subprocess.run([cmd, "--version"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_cli_version(r.stdout) if r.returncode == 0 else None
+
+
+_probe = _probe_cli_version   # 시험이 갈아 끼운다
+
+
+def _refresh_cli(log=None):
+    try:
+        ver = _probe()
+    except Exception:  # noqa: BLE001 — 확인이 실패해도 턴은 예전 방식으로 돈다
+        ver = None
+    with _cli_lock:
+        was = (_cli["known"], _cli["ok"], _cli["ver"])
+        if ver is not None:
+            _cli.update(ok=ver >= MIN_CLI_VERSION, ver=ver, known=True)
+        # 못 알아냈으면 앞에서 알던 값을 그대로 둔다(처음부터 모르면 꺼짐)
+        _cli["at"] = time.time() if ver is not None else time.time() - CLI_TTL_KNOWN + CLI_TTL_UNKNOWN
+        _cli["busy"] = False
+        now = (_cli["known"], _cli["ok"], _cli["ver"])
+    if log and now != was and now[0]:
+        v = ".".join(str(x) for x in now[2])
+        need = ".".join(str(x) for x in MIN_CLI_VERSION)
+        if now[1]:
+            log.info(f"[live] mid-turn input on by default — Claude CLI {v}")
+        else:
+            log.warning(f"[live] mid-turn input off — Claude CLI {v} is older than {need} (messages wait for the next turn)")
+
+
+def cli_ready(log=_logger, wait: bool = False) -> bool:
+    """설치된 claude CLI 가 스트리밍 입력을 확인한 판(MIN_CLI_VERSION) 이상인가.
+
+    부르는 쪽(폴링 스레드 · 하트비트 · 턴 시작)을 막지 않는다 — 값이 낡았으면 뒤에서 다시 확인하고 지금은 알던 값을 돌려준다.
+    한 번도 확인 못 했으면 False(예전 방식). wait=True 는 그 자리에서 확인한다(시험 · 시작 직후 한 번)."""
+    with _cli_lock:
+        stale = time.time() - _cli["at"] > CLI_TTL_KNOWN
+        if not stale or _cli["busy"]:
+            return _cli["ok"]
+        _cli["busy"] = True
+    if wait:
+        _refresh_cli(log)
+    else:
+        threading.Thread(target=_refresh_cli, args=(log,), daemon=True, name="live-cli-version").start()
+    with _cli_lock:
+        return _cli["ok"]
+
+
 def enabled(config: dict, is_windows: bool = False) -> bool:
-    """이 데몬이 실행 중 전달을 쓰는가 — config `stream_input`(기본 꺼짐). 윈도우는 파이프 select 가 달라 뺀다."""
-    return bool(config.get("stream_input")) and not is_windows
+    """이 데몬이 실행 중 전달을 쓰는가 — **기본 켜짐**(2026-12-06). 윈도우는 파이프 select 가 달라 뺀다.
+
+    config `stream_input`: 없음 = 켜짐(단, CLI 가 확인한 판 이상일 때만) · false = 끔 · true = CLI 판과 상관없이 켬."""
+    if is_windows:
+        return False
+    v = config.get("stream_input")
+    if v is None:
+        return cli_ready()
+    return bool(v)
 
 
 def auto_enabled(config: dict, is_windows: bool = False) -> bool:

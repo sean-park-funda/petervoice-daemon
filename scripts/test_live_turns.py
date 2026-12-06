@@ -126,8 +126,69 @@ t = live_turns.mid_turn_text("하던 거 말고 B 로 해", "[relay from:x]\n참
 check("머리말 + 유저 글 + 같이 온 자동 메시지", t.startswith(live_turns.MID_TURN_HEADER) and "하던 거 말고 B 로 해" in t
       and t.index(live_turns.RIDER_HEADER) > t.index("하던 거 말고 B 로 해") and t.endswith("[relay from:x]\n참고"))
 check("같이 온 것이 없으면 구분선도 없다", live_turns.RIDER_HEADER not in live_turns.mid_turn_text("글"))
-check("config 가 꺼져 있으면 안 쓴다 · 윈도우는 뺀다",
-      not live_turns.enabled({}) and live_turns.enabled({"stream_input": True}) and not live_turns.enabled({"stream_input": True}, True))
+
+
+def _reset_cli():
+    live_turns._cli.update(at=0.0, ok=False, ver=None, busy=False, known=False)
+
+
+# 기본 켜짐(2026-12-06) — 설정이 없으면 CLI 판을 보고 켠다. 시험은 실제 claude 를 띄우지 않는다(_probe 를 갈아 끼운다).
+_real_probe = live_turns._probe
+check("판 읽기: 2.1.337 (Claude Code) · 못 읽으면 None",
+      live_turns.parse_cli_version("2.1.337 (Claude Code)\n") == (2, 1, 337) and live_turns.parse_cli_version("") is None
+      and live_turns.parse_cli_version(None) is None and live_turns.parse_cli_version("claude 3.0.12-beta") == (3, 0, 12))
+_reset_cli()
+live_turns._probe = lambda: (2, 1, 337)
+check("설정이 없고 CLI 가 확인한 판 이상이면 켜진다", live_turns.cli_ready(wait=True) and live_turns.enabled({}))
+check("윈도우는 뺀다 · false 는 끈다", not live_turns.enabled({}, True) and not live_turns.enabled({"stream_input": True}, True)
+      and not live_turns.enabled({"stream_input": False}))
+_reset_cli()
+live_turns._probe = lambda: live_turns.MIN_CLI_VERSION
+check("딱 최소 판이면 켜진다", live_turns.cli_ready(wait=True) and live_turns.enabled({}))
+_reset_cli()
+live_turns._probe = lambda: (2, 1, 331)
+check("CLI 가 낡으면 설정이 없을 때 꺼진다(예전처럼 다음 턴)", not live_turns.cli_ready(wait=True) and not live_turns.enabled({}))
+check("true 로 적은 설치는 판과 상관없이 켠다(현행 유지)", live_turns.enabled({"stream_input": True}))
+_reset_cli()
+live_turns._probe = lambda: None
+check("판을 못 알아내면 꺼진 채로 두고 1분 뒤 다시 본다",
+      not live_turns.cli_ready(wait=True) and not live_turns.enabled({})
+      and 0 < live_turns.CLI_TTL_KNOWN - (time.time() - live_turns._cli["at"]) <= live_turns.CLI_TTL_UNKNOWN + 1)
+_reset_cli()
+live_turns._probe = lambda: (2, 1, 337)
+live_turns.cli_ready(wait=True)
+live_turns._cli["at"] = 0.0
+live_turns._probe = lambda: None
+check("알던 값이 있으면 한 번 못 알아냈다고 끄지 않는다", live_turns.cli_ready(wait=True) and live_turns.enabled({}))
+live_turns._cli["at"] = 0.0
+
+
+def _boom():
+    raise RuntimeError("probe blew up")
+
+
+live_turns._probe = _boom
+check("확인이 예외로 끝나도 값을 지키고 다음 확인을 막지 않는다",
+      live_turns.cli_ready(wait=True) and live_turns._cli["busy"] is False)
+_reset_cli()
+
+
+def _slow():
+    time.sleep(0.3)
+    return (2, 1, 337)
+
+
+live_turns._probe = _slow
+_t0 = time.time()
+_first = live_turns.cli_ready()
+_took = time.time() - _t0
+_second_while_busy = live_turns.cli_ready()
+time.sleep(0.6)
+check("부르는 쪽을 막지 않는다 — 처음엔 꺼짐으로 답하고 뒤에서 확인해 켠다",
+      _first is False and _took < 0.1 and _second_while_busy is False and live_turns.cli_ready() is True)
+_reset_cli()
+live_turns._probe = lambda: None    # 뒤 시험이 실제 claude 를 띄우지 않게
+check("설정도 없고 판도 모르면 안 쓴다", not live_turns.enabled({}))
 a, b = live_turns.LiveTurn("reg", FakeProc()), live_turns.LiveTurn("reg", FakeProc())
 live_turns.register("reg", a)
 live_turns.register("reg", b)

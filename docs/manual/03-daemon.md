@@ -188,13 +188,18 @@ POST /api/bot/reply (is_final=true)
   + 툴 로그 별도 메시지 (subtype='tool_log')
 ```
 
-### 실행 중인 턴에 메시지 넣기 (2026-11-30 · config `stream_input`, 기본 꺼짐)
+### 실행 중인 턴에 메시지 넣기 (2026-11-30 · 설치형 맥은 2026-12-06 부터 기본 켜짐)
 
 턴이 도는 동안 같은 담당에게 **사람이 보낸 메시지**를 그 턴에 바로 넣는다(예전에는 대기열에서 턴이 끝나길 기다렸다 따로 한 턴).
 「덧붙임인지 · 바꾸라는 것인지」는 사람이 고르지 않고 에이전트가 글을 보고 판단한다.
 
+- **기본 켜짐 (2026-12-06 Sean 「설치형에다가 다 기본으로 넣어 줘」)**: config 에 `stream_input` 줄이 없으면 켜진다. 끄려면 `stream_input: false` + 데몬 재시작.
+- **CLI 판 확인**: 줄이 없을 때는 설치된 `claude --version` 이 **2.1.332 이상**일 때만 켠다(그 판에서 실험 · 운영 확인). 낮거나 판을 못 알아내면 예전처럼 다음 턴으로 간다 — 턴이 깨지지 않는다. 확인은 뒤에서 돌고(10분마다 · 못 알아냈으면 1분 뒤) 상태가 바뀌면 로그 `[live] mid-turn input on by default — Claude CLI x.y.z` / `mid-turn input off — Claude CLI x.y.z is older than 2.1.332` 가 남는다. `stream_input: true` 로 적은 설치는 판과 상관없이 켠다.
+- **켜졌는지 보기**: 박스 DB `user_status.mid_turn_input`(기기는 `daemon_devices.mid_turn_input`) — 데몬이 하트비트로 신고한 값이다.
+- **시간 제한**: 실행 중에 넣은 사람 글을 에이전트가 읽으면 턴 시간 제한(`claude_hard_timeout_sec` · `…_with_tools_sec`)을 그 순간부터 다시 센다 — 예전에는 그 글이 새 턴이 되어 제한을 처음부터 받았기 때문이다. 자동 메시지(릴레이)는 다시 세지 않는다.
+
 ```
-config stream_input: true
+config stream_input: 없음(기본) 또는 true
   → claude -p --input-format stream-json --replay-user-messages …   (본문은 인자가 아니라 stdin 첫 줄)
   → 턴이 도는 중 사람 메시지 도착 → 같은 프로세스 stdin 에 한 줄 더 (daemon/live_turns.py LiveTurn.inject)
   → CLI 가 돌던 도구 호출이 끝나면 같은 턴에서 읽는다 · 읽은 순간 uuid 를 되돌려 준다 → 「읽음」

@@ -660,6 +660,9 @@ def _run_claude(
         last_stream_time = time.time()
         last_activity_time = time.time()
         process_start_time = time.time()
+        # 시간 제한의 기준 시각. 실행 중에 넣은 사람 글을 에이전트가 읽으면 그 순간으로 다시 잡는다 — 예전에는 그 글이 다음 턴이 되어
+        # 제한을 처음부터 받았다. 다시 안 잡으면 제한 28분째에 받은 지시가 2분 만에 잘린다(고객 설치의 기본 제한은 15 · 30분).
+        _timeout_base = process_start_time
         last_tool_time = 0.0
         stdout_timeout = config.get("claude_stdout_timeout_sec", 600)
         hard_timeout = config.get("claude_hard_timeout_sec", 900)
@@ -725,7 +728,7 @@ def _run_claude(
                     pass
                 break
 
-            elapsed = time.time() - process_start_time
+            elapsed = time.time() - _timeout_base
             effective_hard_timeout = hard_timeout_with_tools if last_tool_time > 0 else hard_timeout
             if elapsed > effective_hard_timeout:
                 label = "with-tools" if last_tool_time > 0 else "no-tools"
@@ -807,6 +810,8 @@ def _run_claude(
                     logger.info(f"[live] {project}: mid-turn message read after {time.time() - _read['at']:.1f}s "
                                 f"({','.join('#' + str(i) for i in live_turns.entry_ids(_read))})")
                     live_turns.post_state(_rids, "read", project)
+                    if not _read.get("auto_only"):
+                        _timeout_base = time.time()   # 사람 글 — 새 턴이었다면 받았을 시간을 준다(자동 메시지는 그대로)
                 continue
 
             if etype == "system" and "session_id" in event:
