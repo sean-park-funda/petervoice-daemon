@@ -1487,6 +1487,63 @@ function isTunnelRequest(req) {
   return !!req.headers["cf-connecting-ip"];
 }
 
+// ── Local trust ("로컬 요청은 인증 불필요") ──
+// "Local" used to mean "no cf-connecting-ip header". That is true for everything that does not come
+// through the tunnel: other machines on the LAN / tailnet (the portal listens on all interfaces)
+// and, on a shared Mac, the other OS accounts. Both got owner scope without credentials — files,
+// config.json with the api_key, the lot.
+// Local now means: the TCP peer is this machine (loopback), nothing on the way says the request was
+// forwarded for someone else, and, on a shared Mac, the process at the other end belongs to the
+// portal's own OS account. Everyone else authenticates like a tunnel request (session cookie /
+// X-Api-Key / JWT), so nothing is closed to a caller that has credentials.
+function isLoopbackPeer(req) {
+  const a = (req.socket && req.socket.remoteAddress) || "";
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+// A proxy on this machine (Tailscale Serve/Funnel, ngrok, Caddy, another tunnel) connects over
+// loopback on behalf of a remote client. These headers only ever REMOVE trust.
+const FORWARDED_HEADERS = ["x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "tailscale-user-login"];
+function isForwarded(req) {
+  return isTunnelRequest(req) || FORWARDED_HEADERS.some((h) => req.headers[h] !== undefined);
+}
+
+// Shared Mac: is the client end of this loopback connection held by one of OUR processes?
+// lsof is asked for sockets of the portal's own uid only (-u), so a match for the exact
+// "client -> portal" socket name means the caller runs as the portal's account. No match, lsof
+// missing, timeout, over budget, anything unexpected = not ours (the caller has to authenticate).
+// The answer is kept per connection. lsof is synchronous (~40 ms), so it is rationed: a flood of
+// credential-less local connections cannot stall the portal, it only loses its own free pass.
+const LSOF_BIN = process.env.PV_LSOF_BIN || "/usr/sbin/lsof";
+const ownPeerCache = new WeakMap();
+const lsofBudget = { tokens: 20, at: Date.now() }; // burst 20, refill 8 per second
+function peerIsOwnProcess(req) {
+  const sock = req.socket;
+  if (!sock || !sock.remotePort || !sock.localPort) return false;
+  if (ownPeerCache.has(sock)) return ownPeerCache.get(sock);
+  const now = Date.now();
+  lsofBudget.tokens = Math.min(20, lsofBudget.tokens + ((now - lsofBudget.at) / 1000) * 8);
+  lsofBudget.at = now;
+  if (lsofBudget.tokens < 1) return false; // not cached: the same connection may ask again later
+  lsofBudget.tokens -= 1;
+  try {
+    const lo = sock.remoteAddress === "::1" ? "[::1]" : "127.0.0.1";
+    const want = `n${lo}:${sock.remotePort}->${lo}:${sock.localPort}`;
+    // no TCP state filter: a client that already half-closed its side is still the same socket
+    const r = spawnSync(LSOF_BIN, ["-nP", "-a", "-u", String(process.getuid()), `-iTCP:${sock.remotePort}`, "-Fn"],
+      { timeout: 3000, encoding: "utf-8" });
+    if (r.error || r.signal || typeof r.stdout !== "string") return false; // lsof itself failed: do not cache
+    const own = r.stdout.split("\n").includes(want);
+    ownPeerCache.set(sock, own);
+    return own;
+  } catch { return false; }
+}
+
+function isTrustedLocal(req) {
+  if (isForwarded(req) || !isLoopbackPeer(req)) return false;
+  return !MULTI_MODE || peerIsOwnProcess(req);
+}
+
 // ── 클라우드 모드 (공용 클라우드 데몬 호스트 전용) ──
 // PV_CLOUD_MODE=1 로 실행될 때만 활성. 고객 맥미니에선 env 가 없어 완전 무변화.
 const CLOUD_MODE = process.env.PV_CLOUD_MODE === "1";
@@ -1887,12 +1944,13 @@ function verifyAuth(req) {
     return false;
   }
 
-  // 로컬 요청은 인증 불필요
-  if (!isTunnelRequest(req)) return true;
+  // 로컬 요청은 인증 불필요 — 로컬 = 이 머신의 루프백 + (공유 맥이면) 포탈 계정의 프로세스. isTrustedLocal 참고.
+  // 공유 맥에서는 그 판정(lsof)이 비싸므로 자격증명을 먼저 보고, 아무것도 없을 때 맨 끝에서만 묻는다.
+  if (!MULTI_MODE && isTrustedLocal(req)) return true;
 
   const config = loadConfig();
   const apiKey = config.api_key;
-  if (!apiKey) return false;
+  if (!apiKey) return MULTI_MODE && isTrustedLocal(req);
 
   // 1. 세션 쿠키 인증 (접속 시마다 만료 연장)
   const cookies = parseCookies(req);
@@ -1931,7 +1989,7 @@ function verifyAuth(req) {
   const queryPayload = queryToken ? verifyJwt(queryToken, apiKey) : null;
   if (queryPayload && jwtScopeAllows(queryPayload, req)) return true;
 
-  return false;
+  return MULTI_MODE && isTrustedLocal(req);
 }
 
 // JWT auth → 세션 쿠키 발급, 302 redirect

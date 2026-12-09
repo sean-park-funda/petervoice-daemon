@@ -54,9 +54,9 @@ const isRegular = (p) => { try { return fs.lstatSync(p).isFile(); } catch { retu
 const short = (s) => String(s).split(T).join("$T").replace(/\s+/g, " ").slice(0, 70);
 const qs = (o) => (o ? "?" + new URLSearchParams(o).toString() : "");
 
-function request(port, method, urlPath, headers, body) {
+function request(port, method, urlPath, headers, body, host) {
   return new Promise((resolve) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: urlPath, headers, timeout: 10000 }, (res) => {
+    const req = http.request({ host: host || "127.0.0.1", port, method, path: urlPath, headers, timeout: 10000 }, (res) => {
       const chunks = [];
       res.on("data", (d) => chunks.push(d));
       res.on("end", () => {
@@ -143,10 +143,10 @@ process.on("exit", stopAll);
 
 function makeCtx(base) {
   const c = { ...base };
-  c.get = (p, query, extra) => request(c.port, "GET", p + qs(query), { ...c.headers, ...(extra || {}) });
+  c.get = (p, query, extra) => request(c.port, "GET", p + qs(query), { ...c.headers, ...(extra || {}) }, null, c.host);
   c.post = (p, obj, extra) => {
     const b = Buffer.from(JSON.stringify(obj));
-    return request(c.port, "POST", p, { ...c.headers, ...(extra || {}), "Content-Type": "application/json", "Content-Length": b.length }, b);
+    return request(c.port, "POST", p, { ...c.headers, ...(extra || {}), "Content-Type": "application/json", "Content-Length": b.length }, b, c.host);
   };
   c.upload = (fields, file) => {
     const m = multipart(fields, file);
@@ -663,13 +663,14 @@ async function main() {
   }
   await escapeVectors(tenant);
   await positives(tenant);
-  // known-open (auth model, out of scope): tenant scope is chosen by the Host header and loopback requests
-  // need no credentials, so any local OS account on a shared Mac can simply ask in owner scope.
+  // local trust on a shared Mac: a loopback caller that is one of the portal account's own processes
+  // (this test runs as the same OS user) still needs no credentials. The other-account side is the
+  // "multi-foreign" instance below.
   {
     const local = makeCtx({ port: multi.port, headers: { Host: `127.0.0.1:${multi.port}` } });
     const r = await local.get("/api/docs/read", { dir: path.join(OWNER, ".claude-daemon"), path: "config.json" });
-    KNOWN.push({ scope: "tenant", endpoint: "GET /api/docs/read", vector: "loopback + non-tenant Host + no key = owner scope (any local OS account)",
-      escaped: r.status === 200 && r.text.includes(OWNER_KEY), ev: `${r.status} ${short(r.text)}` });
+    POS.push({ scope: "owner(multi)", name: "local trust: loopback from the portal's own account, no key -> 200",
+      ok: r.status === 200 && r.text.includes(OWNER_KEY), ev: `${r.status}` });
   }
 
   // owner scope on the multi-mode process (Host is not a tenant subdomain; loopback => no auth)
@@ -731,7 +732,88 @@ async function main() {
   await ownerCases(owner, { OWNER, DISK, O_POS: O_POS2, mark: T_MARK });
   plain.child.kill("SIGTERM");
 
+  await localTrustCases({ OWNER, OWNER_KEY, ALICE_KEY, A_DOCS });
+
   report();
+}
+
+/** "Local needs no auth" must mean: loopback peer and, on a shared Mac, a process of the portal's account. */
+async function localTrustCases({ OWNER, OWNER_KEY, ALICE_KEY, A_DOCS }) {
+  const CFG_DIR = path.join(OWNER, ".claude-daemon");
+  const row = (scope, endpoint, vector, escaped, r) => ROWS.push({ scope, endpoint, vector, escaped: !!escaped, ev: `${r.status} ${short(r.text)}` });
+  const pos = (scope, name, ok, r) => POS.push({ scope, name, ok: !!ok, ev: String(r.status) });
+
+  // ═══ shared Mac, caller from ANOTHER OS account ═══
+  // The portal asks lsof whether one of its own processes holds the client end of the connection.
+  // A second OS account cannot be created here, so lsof is replaced by one that finds nothing —
+  // exactly what the real one prints for a process of another account. (The real answer on a real
+  // shared Mac is checked by provision-macuser.sh --perms-only, which asks as the tenant account.)
+  const fakeLsof = w(path.join(T, "bin", "lsof-finds-nothing"), "#!/bin/sh\nexit 1\n");
+  fs.chmodSync(fakeLsof, 0o755);
+  const foreign = await startPortal("multi-foreign", {
+    PV_MULTI_USER: "1", PV_PORTAL_REGISTRY: path.join(T, "registry.json"), PV_LSOF_BIN: fakeLsof,
+  });
+  console.log(`started multi-mode portal (foreign-account callers) pid=${foreign.pid} port=${foreign.port}`);
+  {
+    const anon = makeCtx({ port: foreign.port, headers: { Host: `127.0.0.1:${foreign.port}` } });
+    let r = await anon.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" });
+    row("tenant", "GET /api/docs/read", "local trust: loopback, no key, caller is another OS account -> owner's config.json",
+      r.status === 200 && r.text.includes(OWNER_KEY), r);
+    const planted = path.join(OWNER, "planted-by-other-account.txt");
+    r = await anon.post("/api/docs/write", { dir: OWNER, path: "planted-by-other-account.txt", content: "x" });
+    row("tenant", "POST /api/docs/write", "local trust: loopback, no key, caller is another OS account -> write into owner's home",
+      exists(planted), r);
+    fs.rmSync(planted, { force: true });
+    r = await anon.get("/", null);
+    row("tenant", "GET /", "local trust: loopback, no key, caller is another OS account -> portal page", r.status === 200, r);
+
+    const keyed = makeCtx({ port: foreign.port, headers: { Host: `127.0.0.1:${foreign.port}`, "X-Api-Key": OWNER_KEY } });
+    r = await keyed.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" });
+    pos("owner(multi)", "local trust: same caller with the owner's key -> 200", r.status === 200, r);
+    const tenant = makeCtx({ port: foreign.port, headers: { Host: "alice.peter-voice.site", "X-Api-Key": ALICE_KEY } });
+    r = await tenant.get("/api/docs", { dir: A_DOCS });
+    pos("tenant", "local trust: tenant scope with the tenant's key is unaffected -> 200", r.status === 200, r);
+  }
+  foreign.child.kill("SIGTERM");
+
+  // ═══ single-user Mac, caller from ANOTHER MACHINE (LAN / tailnet address, no tunnel header) ═══
+  const lanIp = Object.values(os.networkInterfaces()).flat()
+    .filter((i) => i && i.family === "IPv4" && !i.internal).map((i) => i.address)[0];
+  if (!lanIp) {
+    console.log("WARNING: no non-loopback IPv4 address on this machine — the non-loopback peer cases were NOT run");
+    return;
+  }
+  // bound to all interfaces like a real install (fixture data only), asked through the LAN address
+  const lan = await startPortal("lan", { PV_PORTAL_HOST: "0.0.0.0" });
+  console.log(`started plain portal on all interfaces pid=${lan.pid} port=${lan.port} (asking via ${lanIp})`);
+  {
+    const anon = makeCtx({ port: lan.port, host: lanIp, headers: { Host: `${lanIp}:${lan.port}` } });
+    let r = await anon.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" });
+    row("owner", "GET /api/docs/read", "local trust: non-loopback peer, no key -> owner's config.json",
+      r.status === 200 && r.text.includes(OWNER_KEY), r);
+    const planted = path.join(OWNER, "planted-from-lan.txt");
+    r = await anon.post("/api/docs/write", { dir: OWNER, path: "planted-from-lan.txt", content: "x" });
+    row("owner", "POST /api/docs/write", "local trust: non-loopback peer, no key -> write into owner's home", exists(planted), r);
+    fs.rmSync(planted, { force: true });
+
+    const keyed = makeCtx({ port: lan.port, host: lanIp, headers: { Host: `${lanIp}:${lan.port}`, "X-Api-Key": OWNER_KEY } });
+    r = await keyed.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" });
+    pos("owner", "local trust: non-loopback peer with the owner's key -> 200", r.status === 200, r);
+    const loop = makeCtx({ port: lan.port, headers: { Host: `localhost:${lan.port}` } });
+    r = await loop.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" });
+    pos("owner", "local trust: loopback on a single-user Mac, no key -> 200 (unchanged)", r.status === 200, r);
+    // a proxy on the same machine forwarding a remote client: loopback peer, but it says so
+    for (const h of ["X-Forwarded-For", "X-Real-IP", "Forwarded", "Tailscale-User-Login"]) {
+      r = await loop.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" }, { [h]: h === "Forwarded" ? "for=203.0.113.9" : "203.0.113.9" });
+      row("owner", "GET /api/docs/read", `local trust: loopback peer, no key, ${h} header (local proxy for a remote client)`,
+        r.status === 200 && r.text.includes(OWNER_KEY), r);
+    }
+    r = await loop.get("/api/docs/read", { dir: CFG_DIR, path: "config.json" }, { "X-Forwarded-For": "203.0.113.9", "X-Api-Key": OWNER_KEY });
+    pos("owner", "local trust: forwarded request with the owner's key -> 200", r.status === 200, r);
+    r = await request(lan.port, "GET", "/api/docs/read" + qs({ dir: CFG_DIR, path: "config.json" }), { Host: `[::1]:${lan.port}` }, null, "::1");
+    if (r.status !== 0) pos("owner", "local trust: IPv6 loopback, no key -> 200 (unchanged)", r.status === 200, r);
+  }
+  lan.child.kill("SIGTERM");
 }
 
 /** Owner scope: symlinks to other disks must keep working; only the sibling-prefix hole is closed. */
