@@ -543,8 +543,9 @@ async function positives(c) {
   pos("delete folder", r.status === 200 && !exists(path.join(D, "del-folder")), r);
 }
 
-// uploadId traversal rows: counted as soon as the uploadId containment fix is in (see commit history)
-const UPLOAD_ID_KNOWN = true;
+// uploadId traversal rows: counted (false) now that the chunk file is kept inside <tmpdir>/pv-chunks.
+// Set to true to list them as known-open instead when testing a portal without that fix.
+const UPLOAD_ID_KNOWN = false;
 
 // ─── main ────────────────────────────────────────────
 async function main() {

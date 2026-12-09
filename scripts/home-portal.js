@@ -2278,6 +2278,8 @@ const server = http.createServer((req, res) => {
         const chunkDir = path.join(os.tmpdir(), "pv-chunks");
         fs.mkdirSync(chunkDir, { recursive: true });
         const chunkFile = path.join(chunkDir, `${fields.uploadId}.part`);
+        // uploadId is client input: it must name a file directly inside chunkDir (no "/" or "..")
+        if (path.dirname(chunkFile) !== chunkDir) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "잘못된 uploadId" }, 400); }
         try {
           if (chunkIdx === 0) fs.copyFileSync(file.tempPath, chunkFile);
           else fs.appendFileSync(chunkFile, fs.readFileSync(file.tempPath));
