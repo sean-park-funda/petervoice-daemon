@@ -40,9 +40,10 @@ tar -xzf "$TARBALL" -C "$HOME_DIR" \
   --exclude='*.log' --exclude='*.pid'
 chown -R "$OSUSER:staff" "$DAEMON_DIR"
 
-echo "== 4. 소유자(${OWNER}) 읽기 ACL 재적용"
-# +a 상속은 '이후 생성' 파일에만 붙는다 — 가져온 파일엔 -R 로 직접 걸어야 포탈이 읽는다
-chmod -R +a "user:${OWNER} allow list,search,read,readattr,readextattr,file_inherit,directory_inherit" "$DAEMON_DIR" 2>/dev/null || true
+echo "== 4. 권한 다시 맞춤 (홈 700 · 주인 ${OWNER} 계정 ACL 은 포털이 읽는 것만)"
+# 가져온 파일에는 ACL 이 없다(+a 상속은 '이후 생성' 파일에만 붙는다). 권한 규칙은 provision-macuser.sh 한 곳에만 둔다 —
+# 여기서 .claude-daemon 전체에 읽기 ACL 을 다시 걸면 .env.secrets 까지 주인 계정에 읽힌다 (2026-12-09 KI-158)
+"$(cd "$(dirname "$0")" && pwd)/provision-macuser.sh" --perms-only "$USERNAME"
 
 echo "== 5. 데몬 기동"
 launchctl bootstrap system "/Library/LaunchDaemons/${LABEL}.plist"
