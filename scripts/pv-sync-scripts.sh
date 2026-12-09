@@ -8,7 +8,7 @@ export PATH=/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin
 SRC="/Users/Shared/petervoice/peter-voice-daemon/scripts"
 DST="/usr/local/lib/petervoice"
 mkdir -p "$DST"
-for f in provision-macuser.sh pv-mount-homes.sh pv-sync-scripts.sh; do
+for f in provision-macuser.sh pv-mount-homes.sh pv-sync-scripts.sh pv-import-home.sh pv-tenant-ctl.sh pv-bootstrap-host.sh; do
   [ -f "$SRC/$f" ] && install -m 755 -o root -g wheel "$SRC/$f" "$DST/$f"
 done
 # 마이그레이션 등 일회성 헬퍼 (있을 때만)

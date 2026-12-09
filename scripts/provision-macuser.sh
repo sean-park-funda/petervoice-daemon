@@ -22,9 +22,18 @@ set -euo pipefail
 # 데몬/launchd 환경엔 /usr/sbin 이 빠져 있어 sysadminctl/diskutil 이 127 나므로 고정
 export PATH=/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin
 
-USERNAME="${1:?usage: sudo ./provision-macuser.sh <username> <api_key> [quota_gb]}"
+USERNAME="${1:?usage: sudo ./provision-macuser.sh <username> <api_key|@keyfile> [quota_gb]}"
 API_KEY="${2:?api_key required}"
 QUOTA_GB="${3:-30}"
+
+# api_key 를 "@/path/to/file" 로 주면 파일에서 읽는다 — argv 는 ps 로 같은 머신의
+# 다른 OS 계정(= 다른 테넌트)에게 그대로 보이므로, 키를 인자로 넘기지 않는 경로를 둔다.
+if [ "${API_KEY#@}" != "$API_KEY" ]; then
+  KEYFILE="${API_KEY#@}"
+  [ -f "$KEYFILE" ] || { echo "keyfile 없음: $KEYFILE"; exit 1; }
+  API_KEY="$(tr -d '\r\n' < "$KEYFILE")"
+  [ -n "$API_KEY" ] || { echo "keyfile 이 비었습니다: $KEYFILE"; exit 1; }
+fi
 
 OSUSER="pv-${USERNAME}"
 HOME_DIR="/Users/${OSUSER}"
@@ -139,6 +148,23 @@ PYEOF
 
 echo "== [4/6] LaunchDaemon ${LABEL} (로그인 없이 부팅 기동)"
 PLIST="/Library/LaunchDaemons/${LABEL}.plist"
+# 파이썬 경로 자동 탐지: 공유 체크아웃 venv → homebrew python3 → homebrew 버전별 → 시스템
+# (하드코딩하면 안 된다 — 박태준 맥은 /opt/homebrew/bin/python3 가 없고 python3.12 만 있었다)
+PYBIN="${PV_PYTHON:-}"
+if [ -z "$PYBIN" ]; then
+  for cand in "${REPO_DIR}/.venv/bin/python" /opt/homebrew/bin/python3 /opt/homebrew/bin/python3.14 \
+              /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /usr/local/bin/python3 /usr/bin/python3; do
+    [ -x "$cand" ] && { PYBIN="$cand"; break; }
+  done
+fi
+[ -n "$PYBIN" ] || { echo "파이썬을 찾지 못했습니다 (PV_PYTHON 으로 지정하세요)"; exit 1; }
+echo "   python: ${PYBIN}"
+# 데몬 의존성이 그 파이썬에 있는지 확인 (없으면 데몬이 기동 직후 죽는다)
+if ! "$PYBIN" -c "import requests" >/dev/null 2>&1; then
+  echo "   ⚠ ${PYBIN} 에 데몬 의존성이 없습니다 — 공유 체크아웃 venv 를 만드세요:"
+  echo "     ${REPO_DIR}/.venv (pv-bootstrap-host.sh 가 생성)"
+  exit 1
+fi
 cat > "$PLIST" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -148,7 +174,7 @@ cat > "$PLIST" << EOF
     <key>UserName</key><string>${OSUSER}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/homebrew/bin/python3</string>
+        <string>${PYBIN}</string>
         <string>${REPO_DIR}/scripts/claude_daemon.py</string>
         <string>--config-dir</string>
         <string>${DAEMON_DIR}</string>
