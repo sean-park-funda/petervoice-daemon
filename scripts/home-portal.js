@@ -918,25 +918,93 @@ function execUnpublish(body) {
 
 // ─── Docs API ───────────────────────────────────────
 
-function validateDocsDir(dir) {
+// ── Scope containment (real-path check) ──
+// Lexical checks (path.resolve + startsWith) follow whatever symlink a tenant / cloud user plants in
+// their own tree, and the portal then reads or writes the target with ITS OS identity. So in tenant
+// scope (shared Mac) and cloud scope the REAL path must stay inside the real scope root:
+// the tenant's home, or <CLOUD_USERS_ROOT>/<uid>.
+// Owner scope has no scope root (null) and is not checked at all: the portal serves its own OS user
+// there (no privilege boundary), and owners legitimately symlink docs folders to other disks.
+// NOTE: this is check-then-use, not a sandbox. It stops planted links; a process that can write
+// inside the tree can still swap a link in between the check and the open, and wins that race
+// easily. A real boundary needs the file I/O to run as the tenant / inside the user's container.
+const withSep = (p) => (p.endsWith(path.sep) ? p : p + path.sep);
+
+// dir: an already validated (resolved) docs dir. tenant: tenantFromReq(req) or null.
+function docsScopeRoot(dir, tenant) {
+  if (CLOUD_MODE) {
+    const root = path.resolve(CLOUD_USERS_ROOT);
+    return path.join(root, path.relative(root, dir).split(path.sep)[0]);
+  }
+  return tenant ? path.resolve(tenant.home) : null;
+}
+
+// Real path of p. For a path that does not exist yet (upload / mkdir targets) the deepest existing
+// ancestor is resolved and the missing tail re-appended. null = cannot be resolved safely.
+// (Plain fs.realpathSync, not .native: it walks the path with lstat/readlink, which needs only
+// search permission on the parent directories — all the portal's account has on a tenant home.)
+function realOf(p) {
+  let cur = path.resolve(p), rest = "";
+  for (;;) {
+    try { return path.join(fs.realpathSync(cur), rest); } catch (e) {
+      // ENOENT although the entry itself exists = dangling symlink; a write would follow it
+      if (e.code !== "ENOENT" || fs.lstatSync(cur, { throwIfNoEntry: false })) return null;
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      rest = path.join(path.basename(cur), rest);
+      cur = parent;
+    }
+  }
+}
+
+function realInside(root, target) {
+  if (!root) return true; // owner scope
+  try {
+    const r = realOf(root), t = realOf(target);
+    return !!r && !!t && (t === r || t.startsWith(withSep(r)));
+  } catch { return false; }
+}
+
+// base: validateDocsDir() result. full must be base or below it ("/x/docs" must not match
+// "/x/docs-other") and, in tenant/cloud scope, really inside the scope root.
+function docsPathOk(base, full, tenant) {
+  if (full !== base && !full.startsWith(withSep(base))) return false;
+  return realInside(docsScopeRoot(base, tenant), full);
+}
+
+// fs.cpSync(recursive) merges into an existing destination and follows symlinks nested in it,
+// so every path the copy will write is checked, not only the top one.
+function copyDestOk(root, src, dst) {
+  if (!root) return true; // owner scope
+  if (!realInside(root, dst)) return false;
+  let st;
+  try { st = fs.lstatSync(src); } catch { return true; }
+  if (!st.isDirectory()) return true;
+  return fs.readdirSync(src).every((n) => copyDestOk(root, path.join(src, n), path.join(dst, n)));
+}
+
+function validateDocsDir(dir, tenant) {
   const resolved = path.resolve(dir);
   if (CLOUD_MODE) {
     // 클라우드: 유저 워크스페이스 루트 하위만 허용.
     // 유저별 바인딩(본인 uid 폴더 강제)은 웹 프록시가 세션 기준으로 수행 — 여긴 2차 방어.
-    return resolved.startsWith(path.resolve(CLOUD_USERS_ROOT) + path.sep) ? resolved : null;
+    if (!resolved.startsWith(path.resolve(CLOUD_USERS_ROOT) + path.sep)) return null;
+    return realInside(docsScopeRoot(resolved), resolved) ? resolved : null;
   }
+  // 테넌트 요청: 그 유저 홈 하위(실경로)만 — multipart dir / targetDir 는 진입부 초크포인트를 거치지 않는다
+  if (tenant) return realInside(docsScopeRoot(resolved, tenant), resolved) ? resolved : null;
   // path traversal 방지: 홈 디렉토리 하위만 허용
   // (공유 맥 모드에선 레지스트리의 테넌트 홈도 허용 — 테넌트별 격리는 서버 진입부
   // 초크포인트가 강제하고, 여긴 머신 경계 방어)
   const homeDir = os.homedir();
-  if (resolved.startsWith(homeDir)) return resolved;
+  if (resolved === homeDir || resolved.startsWith(withSep(homeDir))) return resolved;
   for (const u of Object.values(multiUsers())) {
     if (u.home && resolved.startsWith(path.resolve(u.home) + path.sep)) return resolved;
   }
   return null;
 }
 
-function apiDocsAll(baseConfigDir, baseHome) {
+function apiDocsAll(baseConfigDir, baseHome, tenant) {
   const projectsMap = {};
   const daemonProjects = path.join(baseConfigDir || CONFIG_DIR, "projects");
   if (fs.existsSync(daemonProjects)) {
@@ -959,7 +1027,7 @@ function apiDocsAll(baseConfigDir, baseHome) {
   for (const [id, info] of Object.entries(projectsMap)) {
     const docsDir = path.join(info.dir, "docs");
     if (!fs.existsSync(docsDir)) continue;
-    const tree = apiDocsList(docsDir);
+    const tree = apiDocsList(docsDir, tenant);
     if (!tree.documents || tree.documents.length === 0) continue;
     result.push({ id, name: id, docsDir, documents: tree.documents });
   }
@@ -967,8 +1035,8 @@ function apiDocsAll(baseConfigDir, baseHome) {
   return { projects: result };
 }
 
-function apiDocsList(docsDir) {
-  const validated = validateDocsDir(docsDir);
+function apiDocsList(docsDir, tenant) {
+  const validated = validateDocsDir(docsDir, tenant);
   if (!validated) return { error: "접근 불가 경로" };
   if (!fs.existsSync(validated)) {
     try { fs.mkdirSync(validated, { recursive: true }); } catch {}
@@ -978,6 +1046,7 @@ function apiDocsList(docsDir) {
   // 계층 구조로 반환 (DocumentsPanel Doc 인터페이스 호환)
   const foldersMap = {}; // relPath → folder doc
   const rootDocs = [];
+  const scopeRoot = docsScopeRoot(validated, tenant);
 
   function scan(dir, prefix, parentId) {
     try {
@@ -993,6 +1062,8 @@ function apiDocsList(docsDir) {
       for (const entry of sorted) {
         const fullPath = path.join(dir, entry.name);
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        // tenant/cloud: a link that leaves the scope root is not listed (never stat it, never descend)
+        if (scopeRoot && entry.isSymbolicLink() && !realInside(scopeRoot, fullPath)) continue;
 
         if (entry.isDirectory()) {
           const folder = {
@@ -1059,14 +1130,14 @@ function apiDocsList(docsDir) {
   return { documents: rootDocs };
 }
 
-function apiDocsRead(docsDir, docPath) {
-  const validated = validateDocsDir(docsDir);
+function apiDocsRead(docsDir, docPath, tenant) {
+  const validated = validateDocsDir(docsDir, tenant);
   if (!validated) return { error: "접근 불가 경로" };
 
   const filePath = path.resolve(validated, docPath);
 
   // path traversal 방지
-  if (!filePath.startsWith(validated)) return { error: "접근 불가 경로" };
+  if (!docsPathOk(validated, filePath, tenant)) return { error: "접근 불가 경로" };
   if (!fs.existsSync(filePath)) return { error: "파일 없음" };
 
   // 텍스트로 읽을 수 있는 확장자만 허용
@@ -1107,12 +1178,13 @@ const MIME_TYPES = {
 
 // opts.range: 요청의 Range 헤더 (부분 전송 → PDF 첫 페이지·비디오 시크가 즉시 뜬다)
 // opts.download: true 면 Content-Disposition: attachment (브라우저가 곧장 디스크로 저장)
+// opts.tenant: 테넌트 요청이면 tenantFromReq(req) — 스코프 루트(실경로) 검사에 쓴다
 function serveDocsFile(res, docsDir, filePath, opts = {}) {
-  const validated = validateDocsDir(docsDir);
+  const validated = validateDocsDir(docsDir, opts.tenant);
   if (!validated) { res.writeHead(403); res.end("Forbidden"); return; }
 
   const fullPath = path.resolve(validated, filePath);
-  if (!fullPath.startsWith(validated)) { res.writeHead(403); res.end("Forbidden"); return; }
+  if (!docsPathOk(validated, fullPath, opts.tenant)) { res.writeHead(403); res.end("Forbidden"); return; }
   if (!fs.existsSync(fullPath)) { res.writeHead(404); res.end("Not found"); return; }
 
   try {
@@ -1179,14 +1251,14 @@ function serveDocsFile(res, docsDir, filePath, opts = {}) {
   }
 }
 
-function apiDocsMkdir(docsDir, name) {
-  const validated = validateDocsDir(docsDir);
+function apiDocsMkdir(docsDir, name, tenant) {
+  const validated = validateDocsDir(docsDir, tenant);
   if (!validated) return { error: "접근 불가 경로" };
   if (!name || !/^[a-zA-Z0-9가-힣_\-. /]+$/.test(name)) return { error: "잘못된 폴더명" };
   if (name.includes("..")) return { error: "잘못된 폴더명" };
 
   const target = path.join(validated, name);
-  if (!target.startsWith(validated)) return { error: "접근 불가 경로" };
+  if (!docsPathOk(validated, target, tenant)) return { error: "접근 불가 경로" };
   if (fs.existsSync(target)) return { error: "이미 존재" };
 
   try {
@@ -1914,8 +1986,8 @@ setInterval(() => {
 
 // ─── Docs Search ────────────────────────────────────
 
-function apiDocsSearch(docsDir, query) {
-  const validated = validateDocsDir(docsDir);
+function apiDocsSearch(docsDir, query, tenant) {
+  const validated = validateDocsDir(docsDir, tenant);
   if (!validated) return { error: "접근 불가 경로" };
   if (!fs.existsSync(validated)) return { results: [], total: 0 };
   if (!query || !query.trim()) return { results: [], total: 0 };
@@ -1933,6 +2005,7 @@ function apiDocsSearch(docsDir, query) {
   const SNIPPET_CONTEXT = 60;
 
   const results = [];
+  const scopeRoot = docsScopeRoot(validated, tenant);
 
   function scan(dir, prefix) {
     if (results.length >= MAX_RESULTS) return;
@@ -1943,6 +2016,8 @@ function apiDocsSearch(docsDir, query) {
         if (entry.name.startsWith(".")) continue;
         const fullPath = path.join(dir, entry.name);
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        // tenant/cloud: never read through a link that leaves the scope root
+        if (scopeRoot && entry.isSymbolicLink() && !realInside(scopeRoot, fullPath)) continue;
 
         if (entry.isDirectory()) {
           scan(fullPath, relPath);
@@ -2145,7 +2220,7 @@ const server = http.createServer((req, res) => {
   }
   // Docs API: /api/docs/all — 전체 프로젝트 docs 트리 (테넌트면 그 유저 베이스로)
   else if (pathname === "/api/docs/all" && req.method === "GET") {
-    json(reqTenant ? apiDocsAll(reqTenant.configDir, reqTenant.home) : apiDocsAll());
+    json(reqTenant ? apiDocsAll(reqTenant.configDir, reqTenant.home, reqTenant) : apiDocsAll());
   }
   // Docs API: /api/docs/search — 문서 검색 (dir + q 쿼리 파라미터)
   else if (pathname === "/api/docs/search" && req.method === "GET") {
@@ -2153,20 +2228,20 @@ const server = http.createServer((req, res) => {
     const q = url.searchParams.get("q");
     if (!dir) return json({ error: "dir 파라미터 필요" }, 400);
     if (!q) return json({ results: [], total: 0 });
-    json(apiDocsSearch(dir, q));
+    json(apiDocsSearch(dir, q, reqTenant));
   }
   // Docs API: /api/docs — 문서 목록 (dir 쿼리 파라미터)
   else if (pathname === "/api/docs" && req.method === "GET") {
     const dir = url.searchParams.get("dir");
     if (!dir) return json({ error: "dir 파라미터 필요" }, 400);
-    json(apiDocsList(dir));
+    json(apiDocsList(dir, reqTenant));
   }
   // Docs API: /api/docs/read — 문서 내용 (dir + path 쿼리 파라미터)
   else if (pathname === "/api/docs/read" && req.method === "GET") {
     const dir = url.searchParams.get("dir");
     const docPath = url.searchParams.get("path");
     if (!dir || !docPath) return json({ error: "dir, path 파라미터 필요" }, 400);
-    json(apiDocsRead(dir, docPath));
+    json(apiDocsRead(dir, docPath, reqTenant));
   }
   // Docs API: /api/docs/file — 바이너리 파일 서빙
   else if (pathname === "/api/docs/file" && req.method === "GET") {
@@ -2176,6 +2251,7 @@ const server = http.createServer((req, res) => {
     serveDocsFile(res, dir, filePath, {
       range: req.headers.range,
       download: url.searchParams.get("download") === "1",
+      tenant: reqTenant,
     });
   }
   // Docs API: /api/docs/mkdir — 폴더 생성
@@ -2183,7 +2259,7 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, name } = body;
       if (!dir || !name) return json({ error: "dir, name 필요" }, 400);
-      json(apiDocsMkdir(dir, name));
+      json(apiDocsMkdir(dir, name, reqTenant));
     });
   }
   // Docs API: /api/docs/upload — 파일 업로드 (스트리밍 + 청크 지원)
@@ -2191,7 +2267,7 @@ const server = http.createServer((req, res) => {
     const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1GB (2026-08-27 Sean: 본인 환경이라 상한 완화, 500MB→1GB)
     parseMultipartStreaming(req, MAX_FILE_SIZE).then(({ fields, file }) => {
       if (!fields.dir || !file) return json({ error: "dir, file 필요" }, 400);
-      const validated = validateDocsDir(fields.dir);
+      const validated = validateDocsDir(fields.dir, reqTenant);
       if (!validated) { if (file.tempPath) try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "접근 불가 경로" }, 403); }
       const subpath = fields.path || "";
 
@@ -2213,7 +2289,7 @@ const server = http.createServer((req, res) => {
           const targetDir = subpath ? path.join(validated, path.dirname(subpath)) : validated;
           const fileName = subpath ? path.basename(subpath) : file.filename;
           const targetPath = path.resolve(targetDir, fileName);
-          if (!targetPath.startsWith(validated)) { fs.unlinkSync(chunkFile); return json({ error: "접근 불가 경로" }, 403); }
+          if (!docsPathOk(validated, targetPath, reqTenant)) { fs.unlinkSync(chunkFile); return json({ error: "접근 불가 경로" }, 403); }
           fs.mkdirSync(targetDir, { recursive: true });
           fs.renameSync(chunkFile, targetPath);
           return json({ ok: true, path: path.relative(validated, targetPath), size: stat.size });
@@ -2227,7 +2303,7 @@ const server = http.createServer((req, res) => {
       const targetDir = subpath ? path.join(validated, path.dirname(subpath)) : validated;
       const fileName = subpath ? path.basename(subpath) : file.filename;
       const targetPath = path.resolve(targetDir, fileName);
-      if (!targetPath.startsWith(validated)) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "접근 불가 경로" }, 403); }
+      if (!docsPathOk(validated, targetPath, reqTenant)) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "접근 불가 경로" }, 403); }
       try {
         fs.mkdirSync(targetDir, { recursive: true });
         fs.renameSync(file.tempPath, targetPath);
@@ -2438,14 +2514,18 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, filePath, targetDir, targetPath: tp } = body;
       if (!dir || !filePath || !targetDir) return json({ error: "dir, filePath, targetDir 필요" }, 400);
-      const srcBase = validateDocsDir(dir);
-      const dstBase = validateDocsDir(targetDir);
+      const srcBase = validateDocsDir(dir, reqTenant);
+      const dstBase = validateDocsDir(targetDir, reqTenant);
       if (!srcBase || !dstBase) return json({ error: "접근 불가 경로" }, 403);
+      // cloud: source and destination must be the same user's folder (targetDir is not pinned by the web proxy)
+      const scopeRoot = docsScopeRoot(srcBase, reqTenant);
+      if (scopeRoot !== docsScopeRoot(dstBase, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       const srcFull = path.resolve(srcBase, filePath);
       const dstFull = path.resolve(dstBase, tp || filePath);
-      if (!srcFull.startsWith(srcBase) || !dstFull.startsWith(dstBase)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(srcBase, srcFull, reqTenant) || !docsPathOk(dstBase, dstFull, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       if (!fs.existsSync(srcFull)) return json({ error: "원본 없음" }, 404);
       try {
+        if (!copyDestOk(scopeRoot, srcFull, dstFull)) return json({ error: "접근 불가 경로" }, 403);
         fs.mkdirSync(path.dirname(dstFull), { recursive: true });
         fs.cpSync(srcFull, dstFull, { recursive: true });
         json({ ok: true, dest: path.relative(dstBase, dstFull) });
@@ -2457,12 +2537,14 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, filePath, targetDir, targetPath: tp } = body;
       if (!dir || !filePath || !targetDir) return json({ error: "dir, filePath, targetDir 필요" }, 400);
-      const srcBase = validateDocsDir(dir);
-      const dstBase = validateDocsDir(targetDir);
+      const srcBase = validateDocsDir(dir, reqTenant);
+      const dstBase = validateDocsDir(targetDir, reqTenant);
       if (!srcBase || !dstBase) return json({ error: "접근 불가 경로" }, 403);
+      // cloud: source and destination must be the same user's folder (targetDir is not pinned by the web proxy)
+      if (docsScopeRoot(srcBase, reqTenant) !== docsScopeRoot(dstBase, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       const srcFull = path.resolve(srcBase, filePath);
       const dstFull = path.resolve(dstBase, tp || filePath);
-      if (!srcFull.startsWith(srcBase) || !dstFull.startsWith(dstBase)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(srcBase, srcFull, reqTenant) || !docsPathOk(dstBase, dstFull, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       if (!fs.existsSync(srcFull)) return json({ error: "원본 없음" }, 404);
       try {
         fs.mkdirSync(path.dirname(dstFull), { recursive: true });
@@ -2476,10 +2558,10 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, filePath } = body;
       if (!dir) return json({ error: "dir 필요" }, 400);
-      const base = validateDocsDir(dir);
+      const base = validateDocsDir(dir, reqTenant);
       if (!base) return json({ error: "접근 불가 경로" }, 403);
       const full = (filePath === '' || filePath == null) ? base : path.resolve(base, filePath);
-      if (full !== base && !full.startsWith(base)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(base, full, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       if (!fs.existsSync(full)) return json({ error: "파일 없음" }, 404);
       try {
         fs.rmSync(full, { recursive: true, force: true });
@@ -2492,10 +2574,10 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, path: filePath, content } = body;
       if (!dir || !filePath || content == null) return json({ error: "dir, path, content 필요" }, 400);
-      const base = validateDocsDir(dir);
+      const base = validateDocsDir(dir, reqTenant);
       if (!base) return json({ error: "접근 불가 경로" }, 403);
       const full = path.resolve(base, filePath);
-      if (!full.startsWith(base)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(base, full, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       try {
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content, "utf-8");
@@ -2508,9 +2590,13 @@ const server = http.createServer((req, res) => {
     const dir = url.searchParams.get("dir");
     const type = url.searchParams.get("type") || "html"; // html | report | stats
     if (!dir) return json({ error: "dir 파라미터 필요" }, 400);
-    const base = validateDocsDir(dir);
+    const base = validateDocsDir(dir, reqTenant);
     if (!base) return json({ error: "접근 불가 경로" }, 403);
     const graphDir = path.join(base, "graphify-out");
+    // cloud: graphify-out, or one of the files served below, may be a link out of the user's folder
+    if (!["graph.html", "GRAPH_REPORT.md", "graph.json"].every((f) => docsPathOk(base, path.join(graphDir, f), reqTenant))) {
+      return json({ error: "접근 불가 경로" }, 403);
+    }
     if (!fs.existsSync(graphDir)) return json({ error: "그래프 없음" }, 404);
 
     if (type === "html") {
@@ -2699,10 +2785,10 @@ const server = http.createServer((req, res) => {
     const token = url.searchParams.get("token");
     if (!dir || !filePath) { res.writeHead(400); res.end("dir, path 파라미터 필요"); return; }
 
-    const validated = validateDocsDir(dir);
+    const validated = validateDocsDir(dir, reqTenant);
     if (!validated) { res.writeHead(403); res.end("Forbidden"); return; }
     const fullPath = path.resolve(validated, filePath);
-    if (!fullPath.startsWith(validated) || !fs.existsSync(fullPath)) { res.writeHead(404); res.end("Not found"); return; }
+    if (!docsPathOk(validated, fullPath, reqTenant) || !fs.existsSync(fullPath)) { res.writeHead(404); res.end("Not found"); return; }
 
     const ext = path.extname(fullPath).toLowerCase();
     const title = path.basename(filePath, ext);
@@ -2713,7 +2799,7 @@ const server = http.createServer((req, res) => {
 
     // 이미지: 직접 서빙
     if (isImage) {
-      serveDocsFile(res, dir, filePath);
+      serveDocsFile(res, dir, filePath, { tenant: reqTenant });
       return;
     }
 
