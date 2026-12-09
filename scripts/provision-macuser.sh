@@ -240,6 +240,20 @@ verify_isolation() {
   if sudo -u "$OWNER" /bin/ls "$HOME_DIR" >/dev/null 2>&1; then
     echo "   ✗ 주인 계정이 테넌트 홈 목록을 볼 수 있습니다 (통과만 돼야 합니다 — 옛 넓은 ACL 이 남았습니다)"; bad=1
   fi
+  # 홈 권한과 별개의 길: 주인의 포탈(127.0.0.1:3000)은 주인 계정으로 돈다. 옛 판은 「터널 헤더가 없으면
+  # 로컬 = 주인」으로 보아, 테넌트 계정이 인증 없이 물어도 주인 홈을 읽고 썼다(12/09 수정 — home-portal.js
+  # isTrustedLocal). 테넌트 계정으로 실제로 물어 본다. 본문은 버리고 상태 코드만 본다.
+  local pcode portal_note=""
+  pcode="$(sudo -u "$OSUSER" /usr/bin/curl -s -o /dev/null -m 5 -w '%{http_code}' \
+    --get --data-urlencode "dir=${OWNER_HOME}" "http://127.0.0.1:3000/api/docs" 2>/dev/null || true)"
+  case "$pcode" in
+    200)
+      echo "   ✗ 테넌트 ${OSUSER} 가 로컬 포탈(127.0.0.1:3000)에 인증 없이 물어 주인 홈을 읽습니다 — 주인 계정의 포탈이 옛 판입니다."
+      echo "     주인 데몬 레포를 최신으로 올리고 포탈을 다시 띄운 뒤(launchctl kickstart -k gui/<주인 uid>/com.petervoice.home-portal) 다시 실행하세요"
+      bad=1 ;;
+    401|403) portal_note=" · 테넌트→로컬 포탈 주인 범위 막힘" ;;
+    *) echo "   ⚠ 로컬 포탈(127.0.0.1:3000)이 응답하지 않아(${pcode:-응답 없음}) 포탈 경로는 확인하지 못했습니다" ;;
+  esac
   # 프로젝트 폴더에서 주인 계정(포털)이 실제로 못 읽는 것을 센다. 모드가 아니라 access(2) 로 본다 —
   # 600 파일도 ACL 로 읽히므로 모드만 보면 틀린다. 실패로 치지는 않고 알리기만 한다.
   local unread
@@ -250,7 +264,7 @@ verify_isolation() {
     printf '%s\n' "$unread" | tail -n +2 | sed 's/^/       /'
   fi
   if [ "$bad" = "0" ]; then
-    echo "   ✓ 확인: 테넌트→주인 홈 막힘 · 다른 테넌트→이 홈 막힘 · 주인→config.json·projects 읽힘 · 주인→.env.secrets·홈 목록 막힘"
+    echo "   ✓ 확인: 테넌트→주인 홈 막힘 · 다른 테넌트→이 홈 막힘 · 주인→config.json·projects 읽힘 · 주인→.env.secrets·홈 목록 막힘${portal_note}"
   fi
   return "$bad"
 }
