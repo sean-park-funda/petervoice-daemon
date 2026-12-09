@@ -126,17 +126,19 @@ converge_owner_acl() {
   #    +a 상속은 「이후 생성」 파일에만 붙으므로 이미 있는 문서는 -R 로 직접 붙인다. 같은 항목은 겹쳐 쌓이지 않는다(실측).
   for root in "$ddir/projects" "$home/Projects" "$home/workspace"; do
     [ -d "$root" ] || continue
-    tchmod -R +a "$rd" "$root" >/dev/null 2>&1 \
-      || echo "   ⚠ ${root} 아래 일부에 ACL 을 못 붙였습니다 (깨진 링크 등) — 문서탭에서 안 보이는 파일이 있으면 확인"
+    # 종료 코드는 보지 않는다 — 테넌트 것이 아닌 파일을 가리키는 링크가 하나만 있어도 1 이 나온다(전략팀 맥 실측).
+    # 실제로 읽히는지는 verify_isolation 이 주인 계정으로 직접 열어 보고 센다.
+    tchmod -R +a "$rd" "$root" >/dev/null 2>&1 || true
   done
 
   # 3) 나머지에 퍼져 있는 옛 넓은 ACL 을 걷는다 (홈 전체 상속분 + .claude-daemon 에 -R 로 붙였던 것).
   #    위 1)·2) 자리는 건너뛴다. 오래 걸려도 포털은 이미 읽을 것을 다 읽는다.
   tsh '
     old=$1; home=$2; ddir=$3
-    /usr/bin/find "$home" -mindepth 1 -maxdepth 1 ! -name .claude-daemon ! -name Projects ! -name workspace \
+    # -iname: 볼륨이 대소문자를 가리지 않아 ~/projects 도 위 2) 의 ~/Projects 와 같은 폴더다
+    /usr/bin/find "$home" -mindepth 1 -maxdepth 1 ! -iname .claude-daemon ! -iname Projects ! -iname workspace \
       -exec /bin/chmod -R -a "$old" {} + >/dev/null 2>&1
-    /usr/bin/find "$ddir" -mindepth 1 -maxdepth 1 ! -name config.json ! -name projects \
+    /usr/bin/find "$ddir" -mindepth 1 -maxdepth 1 ! -iname config.json ! -iname projects \
       -exec /bin/chmod -R -a "$old" {} + >/dev/null 2>&1
     if [ -f "$ddir/.env.secrets" ]; then /bin/chmod go-rwx "$ddir/.env.secrets"; fi
     exit 0
@@ -238,6 +240,15 @@ verify_isolation() {
   if sudo -u "$OWNER" /bin/ls "$HOME_DIR" >/dev/null 2>&1; then
     echo "   ✗ 주인 계정이 테넌트 홈 목록을 볼 수 있습니다 (통과만 돼야 합니다 — 옛 넓은 ACL 이 남았습니다)"; bad=1
   fi
+  # 프로젝트 폴더에서 주인 계정(포털)이 실제로 못 읽는 것을 센다. 모드가 아니라 access(2) 로 본다 —
+  # 600 파일도 ACL 로 읽히므로 모드만 보면 틀린다. 실패로 치지는 않고 알리기만 한다.
+  local unread
+  unread="$(sudo -u "$OWNER" /usr/bin/perl -e 'use filetest "access"; use File::Find; my ($bad,@ex)=(0); my @r=grep { -d $_ } @ARGV; find({no_chdir=>1,wanted=>sub{ return if -l $_; unless(-r $_){$bad++; push @ex,$_ if @ex<3} }}, @r) if @r; print "$bad\n"; print "$_\n" for @ex;' \
+    "$DAEMON_DIR/projects" "$HOME_DIR/Projects" "$HOME_DIR/workspace" 2>/dev/null || true)"
+  if [ -n "$unread" ] && [ "$(printf '%s\n' "$unread" | head -1)" != "0" ]; then
+    echo "   ⚠ 프로젝트 폴더에서 주인 계정이 못 읽는 것 $(printf '%s\n' "$unread" | head -1)개 — 문서탭에 안 보일 수 있습니다:"
+    printf '%s\n' "$unread" | tail -n +2 | sed 's/^/       /'
+  fi
   if [ "$bad" = "0" ]; then
     echo "   ✓ 확인: 테넌트→주인 홈 막힘 · 다른 테넌트→이 홈 막힘 · 주인→config.json·projects 읽힘 · 주인→.env.secrets·홈 목록 막힘"
   fi
@@ -270,7 +281,7 @@ else
 fi
 
 echo "== [2/6] APFS 쿼터 볼륨 (${QUOTA_GB}GB) → ${HOME_DIR}"
-if mount | grep -q " on ${HOME_DIR} "; then
+if mount | grep -F " on ${HOME_DIR} (" >/dev/null; then
   echo "   already mounted — 소유권만 보정"
   chown "$OSUSER:staff" "$HOME_DIR"
   chmod 700 "$HOME_DIR"
