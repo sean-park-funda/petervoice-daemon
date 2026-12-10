@@ -85,6 +85,20 @@ env3 = summary_call_env({"claude_auto_compact_window": 400000}, None)
 check("retro/summary call drops the compact window (sees the whole transcript)", "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env3)
 check("retro/summary call keeps the rest of the env", env3.get("ENABLE_CLAUDEAI_MCP_SERVERS") == env1.get("ENABLE_CLAUDEAI_MCP_SERVERS"))
 
+# ── 「다른 계정이 시작한 세션」 이어받기 막음 끄기 (2026-12-11 Sean 결정) ──
+_gate = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+_gate_keep = os.environ.pop(_gate, None)
+try:
+    check("account-switch gate is turned off for every claude call", build_claude_env({}, None).get(_gate) == "1")
+    check("retro/summary call also carries the switch", summary_call_env({}, None).get(_gate) == "1")
+    os.environ[_gate] = "0"
+    check("a value already set on the machine wins (per-Mac opt-out)", build_claude_env({}, None).get(_gate) == "0")
+finally:
+    if _gate_keep is None:
+        os.environ.pop(_gate, None)
+    else:
+        os.environ[_gate] = _gate_keep
+
 # ── 정찰 프롬프트는 캐시 안정 (시각·회차 번호 없음) ──
 import time as _time
 _p1 = scout._user_prompt("HEARTBEAT.md", "최근 발췌")
