@@ -475,6 +475,14 @@ def build_claude_env(config: dict, account_config_dir: str | None = None) -> dic
     else:
         # config 가 단일 원천 — 부모 프로세스(예: 창이 켜진 데몬 턴 안에서 띄운 시험)에서 물려받은 값은 버린다
         env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+    # 「다른 계정이 시작한 세션」 이어받기 막음 끄기 — 2026-12-11 Sean 결정 「막음을 모든 맥에서 끄자」(evolution 이관).
+    # CLI 2.1.341 부터 `claude -p --resume` 이 세션을 시작한 계정과 지금 계정이 다르면 멈춘다(차례로 켜는 중 — 12/11 실측:
+    # json·text 형식은 일부 계정에서 이미 rc 1, 본 턴의 stream-json 은 아직 통과). 이 맥은 자리(claude_seat) 교체로
+    # 이어받기 턴의 65%가 계정을 건너고, 고객 맥은 다른 계정으로 다시 로그인하면 같은 자리에 걸린다. 막히면
+    # 「(Claude 오류: exit 1)」이 세션을 비우지 않은 채 매 턴 되풀이된다. 공식 스위치(2.1.339~)이고 옛 CLI 는 무시한다.
+    # 지금까지의 동작(그냥 이어짐)을 지키는 값이다. 되돌리려면 이 줄을 빼거나 그 맥 환경에 "0" 을 둔다(setdefault 라 존중).
+    # 클라우드 컨테이너(cloud_daemon.py)는 이 함수를 지나지 않는다 — 결정 범위(맥)가 아니라 넣지 않았다.
+    env.setdefault("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1")
     return env
 
 
