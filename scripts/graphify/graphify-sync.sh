@@ -32,6 +32,27 @@ for root in "${PROJECT_ROOTS[@]}"; do
     done
 done
 
+# 다른 맥에 배치된 담당의 사본은 건너뛴다 (2026-12-12 evolution 이관 — graphify-sync-game-mirror).
+# 프로젝트를 다른 기기에 배치하면(pv-project-move · moves/<id>.json 의 phase=placed) 이 맥의 폴더는
+# 5분마다 「기기 → 이 맥 rsync --delete」로 덮이는 사본이다. graphify-out 도 함께 덮이므로 여기서 만든
+# graph.json 은 다음 거울 회차에 기기 판으로 되돌아가고, 그래서 매 주기 「graph.json 보다 새 .md 있음」에
+# 다시 걸렸다 (game-develop: 코드 1.1만 개를 30분마다 처음부터 — 한 번 11분 · 하루 합 5.6시간,
+# 결과는 5분 안에 버려짐). 전역 그래프는 문서 노드만 가져가므로(build-global-graph.py) 잃는 것이 없다.
+# 판정을 못 하면(moves 폴더 없음 · python 실패) 목록이 비어 전처럼 전부 돈다.
+# 되돌리기: 이 블록과 아래 루프의 case 문을 지운다.
+MOVES_DIR="/Users/sean/.claude-daemon/moves"
+MIRRORED_DIRS=$(python3 - "$MOVES_DIR" <<'PY' 2>/dev/null || true
+import glob, json, os, sys
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.json"))):
+    try:
+        d = json.load(open(f, encoding="utf-8"))
+    except Exception:
+        continue
+    if isinstance(d, dict) and d.get("phase") == "placed" and d.get("local_dir"):
+        print(os.path.realpath(d["local_dir"]))
+PY
+)
+
 for project_dir in "${ALL_PROJECT_DIRS[@]}"; do
     [ -d "$project_dir/docs" ] || continue
 
@@ -41,6 +62,16 @@ for project_dir in "${ALL_PROJECT_DIRS[@]}"; do
     if [ ! -f "$project_dir/graphify-out/graph.json" ]; then
         continue
     fi
+
+    # 다른 맥에 배치된 담당의 사본 (위 MIRRORED_DIRS 설명). `printf | grep -q` 로 쓰지 않는다 —
+    # pipefail 아래에서 grep 이 먼저 끝나면 141 이 되어 조건이 조용히 거짓이 된다.
+    real_dir=$(cd "$project_dir" && pwd -P)
+    case $'\n'"$MIRRORED_DIRS"$'\n' in
+        *$'\n'"$real_dir"$'\n'*)
+            log "skip (placed on another device — its mirror overwrites graphify-out): $project_name"
+            continue
+            ;;
+    esac
 
     # graph.json보다 새로운 .md 가 있는지 확인.
     # docs/ 만 보면 conversation-logs/ 나 중첩 레포(peter-voice-daemon 등) 변경을 놓친다
