@@ -2013,6 +2013,15 @@ function handleAuthCallback(req, res, url) {
     return true;
   }
 
+  // 세션 쿠키(7일 · 전체 권한)는 포탈 진입 토큰으로만 만든다. 공유 링크 토큰(scope="share")이나
+  // 앞으로 생길 좁은 scope 토큰이 ?auth= 로 전체 세션이 되면 scope 제한이 통째로 무력해진다.
+  // scope 없음은 구버전 포탈 진입 토큰(웹이 api_key 로만 만든다)이라 그대로 받는다.
+  if (payload.scope && payload.scope !== "portal") {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "이 토큰으로는 로그인할 수 없습니다" }));
+    return true;
+  }
+
   // 세션 생성 (테넌트 세션은 tenant 표시 — 소유자/타 테넌트 스코프에서 무효)
   const sessionToken = generateSessionToken();
   sessions.set(sessionToken, {
