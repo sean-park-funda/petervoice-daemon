@@ -34,6 +34,7 @@ from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DE
                              merge_messages)
 from daemon import live_turns
 from daemon import engine_handoff
+from daemon import scout
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
 import external_notice  # scripts/ 바로 아래 (usage_api 와 같은 자리)
@@ -636,6 +637,11 @@ class Worker(threading.Thread):
             cleanup_downloads(_ephemeral_paths)
 
         dequeue_message(msg_id)
+
+        # 정찰이 깨운 하트비트가 「할 일 없음」으로 끝났는지 센다 — 많은 담당에게만 「정찰 점검 명령」 안내를 붙인다(daemon/scout.py)
+        # 시간 초과 · 엔진 오류 · 고정 문구(로그인 만료 · 계정 한도)로 끝난 턴은 판정이 아니므로 빼고 센다
+        if not _dead_end and not engine_handoff.turn_failed(response, timed_out):
+            scout.note_wake_result(project, body_text(msg), response)
 
         logger.info(f"[{self.bot_name}] Replied msg #{msg_id}: {len(response)} chars, team={_is_team}")
 
