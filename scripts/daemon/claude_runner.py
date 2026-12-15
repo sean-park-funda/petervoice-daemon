@@ -43,6 +43,7 @@ from daemon.sessions import (
     get_session_id, update_session, update_session_by_key,
     reset_session, session_key,
     save_session_context, _save_session_summary, _build_session_context_prompt, save_lost_session_memo,
+    save_codex_fresh_memo,
     get_codex_session_id, get_codex_session_ctx, update_codex_session, reset_codex_session,
     get_codex_session_seat,
     get_gemini_session_id, update_gemini_session, reset_gemini_session,
@@ -1565,6 +1566,11 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
     # 코덱스 세션 기록은 그 턴이 돈 폴더 안에 있다 — 폴더가 달라지면 재개할 수 없으니 새 세션으로 시작한다
     # (아래에서 sid 가 없으면 대화 맥락을 다시 넣는다).
     if sid and not codex_seats.same_home(codex_seats.home_of(_session_seat) or _codex_home(), codex_home or _codex_home()):
+        # 서버에 남아 있는 메모는 한참 전 것일 수 있다 — 최근 대화 발췌를 메모로 남기고 넘어간다(2026-12-15 · 본 세션 키만)
+        try:
+            save_codex_fresh_memo(project, seat_change=True)
+        except Exception as e:
+            logger.error(f"Codex seat-change memo failed for {project}: {e}")
         reset_codex_session(project, reason=f"seat {_session_seat or 'default'} → {seat or 'default'}")
         sid = None
 
@@ -1579,6 +1585,11 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         if not sid:
             context_block = build_branch_context(branch_data)
             prompt = f"{context_block}\n\n---\n\n{prompt}"
+            # 새 세션이면 저장된 인계 메모를 지침 끝에 붙인다(claude 브랜치 길과 같은 자리). 코덱스 · 제미나이 브랜치 길에는
+            # 이 주입이 없어 엔진을 바꾼 브랜치 · /reset 한 브랜치가 빈손으로 열렸다(2026-12-15). 해시(ctx_stable)에는 넣지 않는다.
+            _memo = _new_session_memo(project)
+            if _memo:
+                combined = f"{combined}\n\n{_memo}" if combined else _memo
     elif is_kanban and kanban_card:
         from daemon.kanban import build_kanban_card_context
         combined = build_kanban_prompt(kanban_card)
@@ -1604,7 +1615,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         prompt_content = prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.exists() else ""
         session_context = ""
         if not sid:
-            session_context = _build_session_context_prompt(project)
+            session_context = _new_session_memo(project)
         ctx_stable = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, prompt_content] if p)
         combined = "\n\n".join(p for p in [ctx_stable, session_context] if p)
 
@@ -1876,6 +1887,11 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             # On session error, reset and retry
             if "session" in stderr_output.lower() or "not found" in stderr_output.lower():
                 logger.warning(f"[{bot_name}] Invalid codex session for {project}, resetting (retry {_retry_count + 1})")
+                # 이어받지 못하는 세션 — claude 의 세션 못 찾음 길처럼 최근 대화 발췌를 인계 메모로 남기고 넘어간다(2026-12-15)
+                try:
+                    save_codex_fresh_memo(project)
+                except Exception as e:
+                    logger.error(f"[{bot_name}] Lost-session memo failed for {project}: {e}")
                 reset_codex_session(project)
                 _release_semaphore()
                 if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
@@ -2001,6 +2017,9 @@ def _engine_prompts(project: str, ctx: dict, sid: str | None, prompt: str) -> tu
         combined = build_branch_prompt(ctx["branch_data"])
         if not sid:
             prompt = f"{build_branch_context(ctx['branch_data'])}\n\n---\n\n{prompt}"
+            _memo = _new_session_memo(project)   # 새 세션이면 저장된 인계 메모(2026-12-15 — 코덱스 브랜치 길과 같다)
+            if _memo:
+                combined = f"{combined}\n\n{_memo}" if combined else _memo
         return combined, prompt
     if ctx["is_kanban"] and ctx["kanban_card"]:
         from daemon.kanban import build_kanban_prompt, build_kanban_card_context
@@ -2023,7 +2042,7 @@ def _engine_prompts(project: str, ctx: dict, sid: str | None, prompt: str) -> tu
         common_prompt = common_prompt.replace("{동적으로 키 목록 삽입}", key_list)
     prompt_file = get_prompt_file(project)
     prompt_content = prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.exists() else ""
-    session_context = _build_session_context_prompt(project) if not sid else ""
+    session_context = _new_session_memo(project) if not sid else ""
     combined = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, prompt_content, session_context] if p)
     return combined, prompt
 
@@ -2233,6 +2252,10 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
             # 세션 파일이 사라졌거나 폴더가 바뀌어 재개 실패 → 세션 리셋 후 1회 재시도 (exit 42 "Error resuming session", 10/14 실측)
             if sid and ("resuming session" in stderr_output.lower() or "invalid session" in stderr_output.lower()):
                 logger.warning(f"[{bot_name}] Invalid gemini session for {project}, resetting (retry {_retry_count + 1})")
+                try:
+                    save_codex_fresh_memo(project)   # 이어받지 못하는 세션 — 최근 대화 발췌를 인계 메모로(코덱스와 같은 함수)
+                except Exception as e:
+                    logger.error(f"[{bot_name}] Lost-session memo failed for {project}: {e}")
                 reset_gemini_session(project)
                 _release_semaphore()
                 if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:

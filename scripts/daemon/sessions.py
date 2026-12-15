@@ -153,9 +153,16 @@ LOST_SESSION_OLDER_MAX = 40000   # 실측 메모는 5천~3만1천 자(2026-12-04
 STALE_RESET_HEAD = "[메시지 적은 세션 자동 리셋 — 요약 없이 최근 대화 원본]"
 STALE_RESET_OLDER_NOTE = ("방금 리셋된 세션이 시작되기 전에 저장된 것이라 낡았을 수 있습니다. 위 최근 대화와 어긋나면 최근 대화가 맞고, "
                           "여기 적힌 '원본 기록' 파일도 방금 리셋된 세션이 아니라 그 앞 세션의 것입니다.\n\n")
+# 요약 없이 새 세션으로 넘어가는 세 번째 길 — 담당의 엔진(claude · codex · gemini)이 바뀐 첫 턴(daemon/engine_handoff.py, 2026-12-15).
+# 세션은 엔진마다 따로라 새 엔진은 앞 엔진의 세션을 이어받지 못한다. 전에는 서버에 남아 있던 낡은 메모로(브랜치는 메모 없이) 열렸다.
+ENGINE_SWITCH_HEAD = "[엔진 전환 — 요약 없이 최근 대화 원본]"
+ENGINE_SWITCH_OLDER_NOTE = ("엔진을 바꾸기 전에 저장된 것이라 낡았을 수 있습니다. 위 최근 대화와 어긋나면 최근 대화가 맞고, "
+                            "여기 적힌 '원본 기록' 파일도 방금까지 일한 세션의 것이 아닐 수 있습니다.\n\n")
+# AI 요약이 붙은 엔진 전환 메모의 머리말 — 위 발췌 머리말과 겹치지 않게 둔다(겹치면 다음에 층을 가를 때 요약이 발췌로 취급돼 버려진다)
+ENGINE_SWITCH_SUMMARY_HEAD = "[엔진 전환 인계 요약]"
 # 「발췌 + 그 전 메모」 꼴 메모의 머리말 · 층 안내 — 어느 길이 만든 것이든 다음에 같은 방식으로 층을 가른다
-_EXCERPT_MEMO_HEADS = (LOST_SESSION_HEAD, STALE_RESET_HEAD)
-_EXCERPT_MEMO_OLDER_NOTES = (LOST_SESSION_OLDER_NOTE, STALE_RESET_OLDER_NOTE)
+_EXCERPT_MEMO_HEADS = (LOST_SESSION_HEAD, STALE_RESET_HEAD, ENGINE_SWITCH_HEAD)
+_EXCERPT_MEMO_OLDER_NOTES = (LOST_SESSION_OLDER_NOTE, STALE_RESET_OLDER_NOTE, ENGINE_SWITCH_OLDER_NOTE)
 
 
 def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, now: str,
@@ -261,6 +268,42 @@ def save_stale_reset_memo(key: str, session_id: str, message_count: int, reason:
                               older_note=STALE_RESET_OLDER_NOTE)
 
 
+def engine_switch_intro(prev: str, engine: str, transcript: str = "") -> str:
+    """엔진이 바뀌어 새 세션으로 여는 담당의 인계 메모 머리 안내 — 순수 함수."""
+    text = (f"이 담당의 엔진이 {prev} 에서 {engine} (으)로 바뀌어 새 세션으로 넘어왔습니다. 세션은 엔진마다 따로라 앞 엔진의 세션을 "
+            "이어받지 못해, AI 요약 없이 최근 대화 발췌를 넘깁니다. 발췌의 `[클로드]` 는 엔진과 상관없이 그때 이 담당이 한 답변입니다. "
+            "답변은 메시지마다 앞부분만 남았고 도구 작업의 세부는 없으니, 이어서 할 일이 앞 대화의 작업에 기대면 "
+            "`docs/` 의 해당 문서나 대화 조회 API 로 확인하세요.")
+    if transcript:
+        text += f"\n앞 엔진(claude) 세션의 대화 파일: `{transcript}` (크므로 Read 말고 Grep)"
+    return text
+
+
+def save_engine_switch_memo(project: str, prev: str, engine: str, transcript: str = "") -> str:
+    """엔진이 바뀐 첫 턴, 새 엔진을 새 세션으로 열기 직전에 부른다 — 최근 대화 발췌(+ 서버에 있던 메모)를 인계 메모로 남긴다(LLM 호출 0).
+    돌려주는 값: saved · empty · failed · skip(메모를 읽지 않는 세션 키)."""
+    if not main_session_project(session_key(project)):
+        return "skip"
+    return _save_excerpt_memo(project, "Engine-switch", head=ENGINE_SWITCH_HEAD,
+                              intro=engine_switch_intro(prev, engine, transcript),
+                              older_note=ENGINE_SWITCH_OLDER_NOTE)
+
+
+SEAT_CHANGE_INTRO = ("이 담당의 코덱스 세션이 다른 좌석(로그인 폴더)으로 옮겨져 새 세션으로 넘어왔습니다. 코덱스 세션 기록은 좌석 폴더 안에 있어 "
+                     "앞 세션을 이어받지 못해, 요약 없이 최근 대화 발췌를 넘깁니다. 아래 발췌보다 앞선 대화는 이 메모에 없으니 "
+                     "필요하면 대화 조회 API 로 거슬러 올라가 확인하세요.")
+
+
+def save_codex_fresh_memo(project: str, seat_change: bool = False) -> str:
+    """코덱스 · 제미나이 세션을 이어받지 못해(좌석이 바뀜 · 세션 기록 없음) 새 세션으로 넘어가기 직전에 부른다.
+    claude 의 세션 못 찾음 길(save_lost_session_memo)과 같은 발췌 메모. 본 세션 키만 — 칸반 카드 키는 skip."""
+    if not main_session_project(session_key(project)):
+        return "skip"
+    if seat_change:
+        return _save_excerpt_memo(project, "Codex-seat-change", intro=SEAT_CHANGE_INTRO)
+    return _save_excerpt_memo(project, "Lost-session")
+
+
 def _session_transcript_path(session_id: str, config_dir: str | None = None) -> str:
     """Claude Code 세션 원본 대화 파일(<config>/projects/<slug>/<sid>.jsonl) 경로. 못 찾으면 ''."""
     bases = [Path(config_dir).expanduser()] if config_dir else []
@@ -321,14 +364,16 @@ _summary_inflight_lock = threading.Lock()
 
 
 def save_session_context(project: str, retro: bool | None = None, out: dict | None = None,
-                         account_name: str | None = None) -> bool:
+                         account_name: str | None = None, switch_to: tuple | None = None) -> bool:
     """Save session context before reset: ask Claude to summarize, then store.
 
     retro=False 면 회고 없이 요약만(기본 None = 전역 session_retro 대로). out 을 주면 결과를 채운다:
     kind = "summary"(AI 요약 저장) · "fallback"(요약 실패 → 최근 대화 원본만 저장) · "none"(저장 못 함) · "busy", usage/cost/turns = CLI result 값.
     서버 저장이 실패하면 False(kind "none") — 호출자는 리셋하지 않는다.
     account_name 을 주면 그 계정 라벨로 요약을 돌린다(호출자가 이미 해석해 자리를 판정한 경우 — 두 번 해석하다 어긋나지 않게).
-    같은 세션의 요약이 이미 돌고 있으면(2시간 스윕과 쉼 요약이 겹친 경우) 호출하지 않고 False — `--resume` 두 개가 한 세션에 붙지 않게."""
+    같은 세션의 요약이 이미 돌고 있으면(2시간 스윕과 쉼 요약이 겹친 경우) 호출하지 않고 False — `--resume` 두 개가 한 세션에 붙지 않게.
+    switch_to=(앞 엔진, 새 엔진) 이면 엔진 전환 인계다(daemon/engine_handoff.py): 세션은 리셋되지 않고 남으므로 요약 지시의 첫 문장이 그렇게 바뀌고,
+    메모 머리에 전환 사실을 적는다. 요약이 안 되면 「최근 대화 원본」 폴백을 쓰지 않고 False — 호출자가 발췌 메모(그 전 메모 층 보존)를 쓴다."""
     key = session_key(project)
     with _summary_inflight_lock:
         if key in _summary_inflight:
@@ -339,7 +384,9 @@ def save_session_context(project: str, retro: bool | None = None, out: dict | No
         _summary_inflight.add(key)
     try:
         res: dict = {}
-        ok = _save_session_context(project, retro, res, account_name)
+        # 엔진 전환이 아닐 때는 호출 모양을 그대로 둔다(기존 길 · 기존 시험의 대역과 같은 인자)
+        ok = (_save_session_context(project, retro, res, account_name, switch_to) if switch_to
+              else _save_session_context(project, retro, res, account_name))
         if out is not None:
             out.update(res)
             out.setdefault("kind", "none")
@@ -349,7 +396,15 @@ def save_session_context(project: str, retro: bool | None = None, out: dict | No
             _summary_inflight.discard(key)
 
 
-def _save_session_context(project: str, retro_override: bool | None, out: dict, account_override: str | None = None) -> bool:
+def switch_summary_head(prev: str, engine: str, now: str) -> str:
+    """AI 요약이 붙은 엔진 전환 메모의 머리 — 순수 함수."""
+    return (f"{ENGINE_SWITCH_SUMMARY_HEAD} (저장 {now})\n"
+            f"이 담당의 엔진이 {prev} 에서 {engine} (으)로 바뀌었습니다. 아래 요약은 앞 엔진({prev})의 세션이 엔진을 넘기기 직전에 쓴 것이고, "
+            "그 세션은 지워지지 않고 남아 있습니다. 최근 대화 발췌의 `[클로드]` 는 엔진과 상관없이 그때 이 담당이 한 답변입니다.")
+
+
+def _save_session_context(project: str, retro_override: bool | None, out: dict, account_override: str | None = None,
+                          switch_to: tuple | None = None) -> bool:
     key = session_key(project)
     with sessions_lock:
         sess = g.sessions.get(key)
@@ -357,6 +412,8 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
     # 인계용 발췌는 메시지당 500자(기본)로는 표·시나리오가 중간에서 끊긴다 (티켓 #29).
     recent_max_chars = config.get("session_recent_max_chars", 3000)
     if not sess or not sess.get("session_id"):
+        if switch_to:
+            return False   # 엔진 전환 인계는 폴백을 쓰지 않는다 — 호출자가 발췌 메모를 쓴다
         conv = _fetch_recent_conversation(project, limit=10, max_chars=recent_max_chars)
         if conv:
             fallback = f"[자동 요약 — 이전 세션 요약 불가, 최근 대화 원본]\n\n{conv}"
@@ -391,8 +448,11 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
     playbook_mtime_before = os.path.getmtime(playbook_abs) if os.path.exists(playbook_abs) else None
     retro_block = build_retro_block(playbook_rel, int(retro.get("max_lines") or 15),
                                     datetime.now().strftime("%Y-%m-%d")) if retro_on else ""
+    opening = ("세션이 곧 리셋됩니다. 다음 세션에서 이어갈 수 있도록 지금까지의 핵심 맥락을 요약해주세요.\n" if not switch_to else
+               f"이 담당의 엔진이 {switch_to[0]} 에서 {switch_to[1]} (으)로 바뀝니다. 이 세션은 지워지지 않고 남지만, 다음 턴부터는 다른 엔진의 "
+               "새 세션이 일을 이어갑니다. 그 세션이 이어갈 수 있도록 지금까지의 핵심 맥락을 요약해주세요.\n")
     summary_prompt = retro_block + (
-        "세션이 곧 리셋됩니다. 다음 세션에서 이어갈 수 있도록 지금까지의 핵심 맥락을 요약해주세요.\n"
+        f"{opening}"
         "아래 '최근 대화'는 다음 세션에도 이 발췌 그대로 함께 전달되므로 요약에서는 제외하고, "
         "그 이전 내용만 요약하세요 (최근 대화 내용을 다시 적지 마세요):\n"
         "1. 현재 진행 중인 작업과 상태\n"
@@ -505,6 +565,8 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
             # 슬라이딩 윈도우: 요약(N턴 이전) + 최근 N턴 원문을 함께 저장.
             # 경계는 위 recent_raw로 이미 고정됨(요약에서 제외하도록 지시). 저장/주입 시점 재조회 없음.
             combined = summary_text
+            if switch_to:
+                combined = f"{switch_summary_head(switch_to[0], switch_to[1], datetime.now().strftime('%Y-%m-%d %H:%M'))}\n\n{summary_text}"
             if recent_raw:
                 combined += (f"\n\n## 최근 대화 {recent_turns}건 (발췌 — 메시지당 앞 {recent_max_chars:,}자까지, "
                              f"잘린 메시지는 [잘림] 표시)\n{recent_raw}")
@@ -526,6 +588,8 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
             except Exception:
                 pass
 
+    if switch_to:
+        return False   # 엔진 전환 인계는 폴백을 쓰지 않는다 — 호출자가 발췌 메모(그 전 메모 층 보존)를 쓴다
     conv = _fetch_recent_conversation(project, limit=10, max_chars=recent_max_chars)
     if conv:
         fallback = f"[자동 요약 — AI 요약 실패, 최근 대화 원본]\n\n{conv}{source_note}"
@@ -567,6 +631,19 @@ def _save_codex_sessions():
 def get_codex_session_id(project: str) -> str | None:
     with _codex_sessions_lock:
         return _codex_sessions.get(project, {}).get("session_id")
+
+
+def get_codex_session(project: str) -> dict:
+    """이 담당의 코덱스 세션 기록 사본(없으면 {}) — 엔진 전환 인계가 「마지막으로 돈 때」를 본다."""
+    with _codex_sessions_lock:
+        return dict(_codex_sessions.get(project) or {})
+
+
+def put_codex_session(project: str, record: dict) -> None:
+    """세션 기록을 통째로 되돌려 놓는다 — 엔진 전환 인계가 새 세션으로 열려고 비웠는데 그 턴이 돌지 못했을 때."""
+    with _codex_sessions_lock:
+        _codex_sessions[project] = dict(record)
+    _save_codex_sessions()
 
 
 def get_codex_session_ctx(project: str) -> dict:
@@ -642,6 +719,18 @@ def _save_gemini_sessions():
 def get_gemini_session_id(project: str) -> str | None:
     with _gemini_sessions_lock:
         return _gemini_sessions.get(project, {}).get("session_id")
+
+
+def get_gemini_session(project: str) -> dict:
+    """이 담당의 제미나이 세션 기록 사본(없으면 {})."""
+    with _gemini_sessions_lock:
+        return dict(_gemini_sessions.get(project) or {})
+
+
+def put_gemini_session(project: str, record: dict) -> None:
+    with _gemini_sessions_lock:
+        _gemini_sessions[project] = dict(record)
+    _save_gemini_sessions()
 
 
 def update_gemini_session(project: str, session_id: str):

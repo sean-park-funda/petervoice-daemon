@@ -1,6 +1,7 @@
 """Worker thread: message polling and processing."""
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -32,6 +33,7 @@ from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DE
                              BOOT_GRACE_UPTIME_SEC_DEFAULT, body_text, is_automatic, is_live_auto, is_live_base,
                              merge_messages)
 from daemon import live_turns
+from daemon import engine_handoff
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
 import external_notice  # scripts/ 바로 아래 (usage_api 와 같은 자리)
@@ -514,6 +516,23 @@ class Worker(threading.Thread):
         _segments: list[str] = []
         _live_out: list[dict] = []   # 이 턴이 도는 동안 넣은 메시지들(daemon/live_turns.py) — read 가 False 면 못 읽힌 것
         external_notice.reset_dead_end()   # 이 스레드의 앞선 턴이 남긴 표시를 지운다
+
+        # 엔진 전환 인계(2026-12-15): 이 담당의 직전 턴과 엔진이 다르면 — 세션이 남은 엔진은 이어받고 떠나 있던 구간의 대화를
+        # 이번 메시지 앞에 붙이고, 세션이 없는 엔진은 인계 메모를 새로 저장해 새 세션으로 연다(daemon/engine_handoff.py).
+        _handoff = None
+        _turn_started = time.time()
+        if not (_is_team and process_team_message):
+            try:
+                _handoff = engine_handoff.prepare(
+                    project, _engine, engine_handoff.msg_epoch(msg),
+                    notify=lambda _t: self.reply(_t, reply_to=[msg_id], project=project, is_final=False))
+                if _handoff.get("block"):
+                    prompt_text = _handoff["block"] + prompt_text
+            except Exception as e:  # noqa: BLE001 — 인계 준비가 실패해도 턴은 돈다
+                logger.error(f"[{self.bot_name}] engine handoff prepare failed for {project}: {e}", exc_info=True)
+                _handoff = None
+            _turn_started = time.time()
+
         if _is_team and process_team_message:
             response, tool_lines = process_team_message(
                 prompt_text, project, self, msg_id, _branch_id,
@@ -545,7 +564,19 @@ class Worker(threading.Thread):
         # (읽힌 것은 세션에 한 번 더 들어갈 수 있지만, 잃는 것보다 낫다).
         if response == SHUTDOWN_INTERRUPTED:
             logger.info(f"[{self.bot_name}] msg #{msg_id} interrupted by shutdown — left in queue for auto-resume")
+            if _handoff:
+                try:
+                    engine_handoff.abort(_handoff)   # 새 세션으로 열려고 비운 옛 세션을 되돌린다 — 재시작 뒤 다시 준비한다
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[{self.bot_name}] engine handoff abort failed for {project}: {e}")
             return
+
+        # 이 엔진이 이번 턴에 세션을 남기고 답까지 냈을 때만 「지금 엔진」으로 적는다(아니면 다음 턴이 인계를 다시 준비한다)
+        if _handoff:
+            try:
+                engine_handoff.commit(_handoff, _turn_started, ok=not engine_handoff.turn_failed(response, timed_out))
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[{self.bot_name}] engine handoff commit failed for {project}: {e}")
 
         for _lid in _live_read_ids:
             dequeue_message(_lid)
