@@ -43,6 +43,8 @@ _state: dict | None = None
 # 다음 시도가 잇는다 — 앞 엔진이 「떠난 때」는 첫 시도의 메시지 시각 그대로 두고(타임아웃 후속 메시지에는 시각이 없다),
 # 조금 전에 저장한 인계 메모는 AI 요약을 또 부르지 않고 그대로 쓴다. 데몬 수명 동안만 기억한다.
 _pending: dict = {}
+# 턴이 끝나 세션 기록(last_used)이 적힌 뒤 그 턴의 답이 서버에 올라가기까지의 여유 — 이 안에 올라온 답은 그 세션이 낸 것으로 본다
+_OWN_REPLY_SLACK_SEC = 180
 # 새 엔진이 돌았지만 답 대신 이런 문구로 끝난 턴은 적지 않는다(코덱스 · 제미나이는 오류로 끝나도 세션 기록을 갱신한다)
 _FAILED_PREFIXES = ("(Codex 오류", "(Codex 실행", "(Codex 응답 시간 초과", "(Codex 세션 오류",
                     "(Gemini 오류", "(Gemini 실행", "(Gemini 응답 시간 초과", "(Gemini 세션 오류")
@@ -116,14 +118,34 @@ def session_info(project: str, engine: str) -> dict:
             "message_count": int(s.get("message_count") or 0), "seat_dir": s.get("seat_dir")}
 
 
-def infer_engine(project: str) -> str | None:
-    """기록이 아직 없는 담당의 「직전 엔진」 — 세션이 남아 있는 엔진 중 가장 나중에 쓴 것. 세션이 하나도 없으면 None."""
-    best = None
+def infer_engine(project: str, engine: str | None = None, msg_at: float | None = None) -> str | None:
+    """기록이 아직 없는 담당의 「직전 엔진」 — 세션이 남아 있는 엔진 중 가장 나중에 쓴 것. 세션이 하나도 없으면 None.
+    engine(지금 돌릴 엔진)을 주면 한 가지를 더 가린다: 지금 엔진에는 세션이 없고 다른 엔진의 세션만 남은 경우 — 방금 엔진을 바꾼 것일 수도,
+    지금 엔진의 세션이 막 리셋됐고 남은 것은 옛 시험의 흔적일 수도 있다(이 맥에 그런 옛 코덱스 세션이 22개). 그 세션이 이 담당의
+    마지막 답을 낸 것이 맞을 때만 직전 엔진으로 본다 — 마지막 답이 그 세션이 마지막으로 돈 때보다 한참 뒤면 다른 엔진이 낸 답이다."""
+    have = {}
     for e in ENGINES:
         info = session_info(project, e)
-        if info["session_id"] and info["last_used"] is not None and (best is None or info["last_used"] > best[1]):
-            best = (e, info["last_used"])
-    return best[0] if best else None
+        if info["session_id"] and info["last_used"] is not None:
+            have[e] = info["last_used"]
+    if not have:
+        return None
+    latest = max(have, key=lambda e: have[e])
+    if engine is None or engine in have:
+        return latest
+    rows = _fetch_rows(project, 8)
+    if rows is None:
+        return None   # 가릴 수 없으면 전환으로 보지 않는다(전과 같은 동작)
+    last_bot = None
+    for r in rows:
+        t = server_epoch(r.get("created_at"))
+        text = (r.get("text") or "").strip()
+        if t is None or r.get("type") == "user" or not text or text.startswith("🔧") or (msg_at is not None and t >= msg_at):
+            continue
+        last_bot = t if last_bot is None else max(last_bot, t)
+    if last_bot is None or last_bot > have[latest] + _OWN_REPLY_SLACK_SEC:
+        return None
+    return latest
 
 
 def _take_engine_session(project: str, engine: str, reason: str) -> dict:
@@ -327,7 +349,7 @@ def prepare(project: str, engine: str, msg_at: float | None = None, notify=None)
         return plan
     with _lock:
         st = dict(_load().get(project) or {})
-    prev = st.get("engine") if st.get("engine") in ENGINES else infer_engine(project)
+    prev = st.get("engine") if st.get("engine") in ENGINES else infer_engine(project, engine, msg_at)
     away = {k: float(v) for k, v in (st.get("away") or {}).items() if k in ENGINES and isinstance(v, (int, float))}
     if not prev or prev == engine:
         _pending.pop(project, None)   # 적히지 못한 전환 시도가 남아 있었다면(엔진을 도로 돌려놓음) 버린다 — 다음 전환이 옛 시각을 잇지 않게

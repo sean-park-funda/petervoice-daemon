@@ -156,6 +156,13 @@ def stored():
 P = "branch:77"
 now = float(int(time.time()))   # 정수 초 — 시험이 만드는 created_at 문자열과 float 이 정확히 같게
 
+
+def just_talked(ts):
+    """ts 에 답이 나간 평범한 대화 — 기록이 없는 담당에서 「그 세션이 마지막 답을 냈다」를 가릴 때 쓰인다."""
+    return [{"type": "user", "text": "앞 엔진에게", "created_at": _utc(ts - 10).isoformat() + "+00:00"},
+            {"type": "bot", "text": "앞 엔진의 답", "created_at": _utc(ts + 2).isoformat() + "+00:00"},
+            {"type": "user", "text": "이번 메시지", "created_at": _utc(now).isoformat() + "+00:00"}]
+
 # 1) 처음 보는 담당 — 전환 아님
 fresh_world()
 pl = eh.prepare(P, "claude", now)
@@ -232,6 +239,7 @@ check("재전환 — 세션이 있는 쪽으로 돌아갈 때는 AI 요약을 �
 # 4) 턴이 적은 클로드 세션 → 발췌(LLM 호출 0), 대화 파일 경로 포함
 fresh_world()
 set_claude(P, now - 60, count=3)
+fake["rows"] = just_talked(now - 60)
 pl = eh.prepare(P, "codex", now)
 check("턴 적은 claude→codex — 요약 없이 발췌 메모 · 클로드 대화 파일 경로를 넘긴다",
       pl["mode"] == "fresh" and calls["summary"] == [] and calls["excerpt"] == [(P, "claude", "codex", "/t/c-1.jsonl")], str(calls["excerpt"]))
@@ -239,6 +247,7 @@ check("턴 적은 claude→codex — 요약 없이 발췌 메모 · 클로드 �
 # 5) 요약 실패 → 발췌로
 fresh_world()
 set_claude(P, now - 60, count=30)
+fake["rows"] = just_talked(now - 60)
 fake["summary_ok"] = False
 pl = eh.prepare(P, "codex", now)
 check("요약 실패 — 발췌 메모로 넘긴다", pl["mode"] == "fresh" and len(calls["summary"]) == 1 and len(calls["excerpt"]) == 1)
@@ -255,6 +264,28 @@ check("기록 없음 — 가장 나중에 쓴 세션의 엔진이 직전 엔진"
 pl = eh.prepare(P, "codex", now)
 check("기록 없음 claude→codex(옛 코덱스 세션) — 이어받고, 자기 마지막 답은 빼고 그 뒤 대화를 붙인다",
       pl["mode"] == "resume" and "그 뒤 클로드에게" in pl["block"] and "코덱스의 옛 마지막 답" not in pl["block"], pl["block"][:200])
+
+# 6b) 기록 없음 · 지금 엔진에 세션이 없고 다른 엔진의 세션만 남았다 — 그 세션이 마지막 답을 낸 것일 때만 전환으로 본다
+fresh_world()
+set_codex(P, now - 5000, sid="x-old")           # 옛 시험의 흔적(클로드 세션은 막 리셋돼 없다)
+fake["rows"] = [{"type": "user", "text": "클로드에게", "created_at": _utc(now - 900).isoformat() + "+00:00"},
+                {"type": "bot", "text": "클로드의 답(세션은 그 뒤 리셋됨)", "created_at": _utc(now - 800).isoformat() + "+00:00"},
+                {"type": "user", "text": "이번 메시지", "created_at": _utc(now).isoformat() + "+00:00"}]
+pl = eh.prepare(P, "claude", now)
+check("기록 없음 · 옛 코덱스 세션만 남은 클로드 담당 — 전환으로 보지 않는다(리셋 요약 메모를 덮지 않는다)",
+      pl["mode"] == "none" and calls["excerpt"] == [] and calls["summary"] == [] and ss._codex_sessions[P]["session_id"] == "x-old")
+fresh_world()
+set_codex(P, now - 800, sid="x-live")           # 방금까지 코덱스로 일했다
+fake["rows"] = [{"type": "user", "text": "코덱스에게", "created_at": _utc(now - 900).isoformat() + "+00:00"},
+                {"type": "bot", "text": "코덱스의 답", "created_at": _utc(now - 795).isoformat() + "+00:00"},
+                {"type": "user", "text": "이번 메시지", "created_at": _utc(now).isoformat() + "+00:00"}]
+pl = eh.prepare(P, "claude", now)
+check("기록 없음 · 방금까지 코덱스로 일한 담당을 클로드로 — 전환으로 보고 인계 메모를 남긴다",
+      pl["mode"] == "fresh" and pl["prev"] == "codex" and calls["excerpt"] == [(P, "codex", "claude", "")], str(calls["excerpt"]))
+fresh_world()
+set_codex(P, now - 800, sid="x-live")
+fake["rows"] = None
+check("기록 없음 · 대화를 못 읽어 가릴 수 없으면 전환으로 보지 않는다", eh.prepare(P, "claude", now)["mode"] == "none" and calls["excerpt"] == [])
 
 # 7) 구간이 한도를 넘으면 새 세션 — 옛 세션을 지우고 인계 메모
 fresh_world()
@@ -313,6 +344,7 @@ check("한도 초과 + 메모 실패 — 세션을 지우지 않고 최근 30건
 # 9b) 세션이 없는데 메모 저장 실패 — 그래도 새 세션으로 연다(막지 않는다)
 fresh_world()
 set_claude(P, now - 30, count=3)
+fake["rows"] = just_talked(now - 30)
 fake["excerpt"] = "failed"
 pl = eh.prepare(P, "codex", now)
 check("세션 없음 + 메모 실패 — fresh 로 진행(턴을 막지 않는다)", pl["mode"] == "fresh" and pl["block"] == "")
