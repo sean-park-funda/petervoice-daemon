@@ -123,12 +123,13 @@ Home Portal: POST /api/skills/uninstall
 
 데몬 레포(`petervoice-daemon`)의 `skills/` 폴더에 포함된 스킬은 AutoUpdater를 통해 **전 고객에게 자동 배포**됨.
 
-### 번들 스킬 목록 (7종)
+### 번들 스킬 목록 (주요)
 
 | 스킬 | 설명 |
 |------|------|
 | `notion-api` | Notion 페이지 CRUD |
 | `pdf` | PDF 읽기/합치기/분할 |
+| `hwp` | 한글(hwp·hwpx) 파일 읽기(글·표·메모) · PDF 변환. 첫 실행 때 여는 도구 34MB 를 기기에 설치 |
 | `gmail` | 이메일 발송/검색 |
 | `google-calendar` | 일정 관리 |
 | `local-publish` | Cloudflare 터널 기반 로컬 퍼블리싱 |
