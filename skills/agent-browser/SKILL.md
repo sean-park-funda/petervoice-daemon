@@ -2,7 +2,7 @@
 name: agent-browser
 description: Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task. Triggers include requests to "open a website", "fill out a form", "click a button", "take a screenshot", "scrape data from a page", "test this web app", "login to a site", "automate browser actions", or any task requiring programmatic web interaction.
 allowed-tools: Bash(npx agent-browser:*), Bash(agent-browser:*)
-pv_version: "1.5.0"
+pv_version: "1.5.1"
 ---
 
 # Browser Automation with agent-browser
@@ -44,6 +44,18 @@ agent-browser open https://example.com && agent-browser wait --load networkidle 
 ```
 
 **When to chain:** Use `&&` when you don't need to read the output of an intermediate command before proceeding (e.g., open + wait + screenshot). Run commands separately when you need to parse the output first (e.g., snapshot to discover refs, then interact using those refs).
+
+**긴 앞부분을 줄일 때는 변수 말고 함수로.** 맥의 Bash 도구는 zsh 라서 `AB="agent-browser --session x"; $AB open …` 은
+`command not found` 로 통째로 안 돈다(변수를 낱말로 쪼개지 않는다. `| tail` · `>/dev/null` 이 붙으면 실패가 보이지도 않는다).
+
+```bash
+br(){ agent-browser --session myproj-job --restore myproj-job "$@"; }   # 공유 크롬이면 --cdp … --session … --pin-tab 을 이 안에
+br open https://example.com && br snapshot -i
+```
+
+- 함수는 Bash 호출마다 새로 정의한다(호출마다 새 셸이다).
+- 이름을 `ab` 로 짓지 않는다 — macOS 에 같은 이름의 명령(`/usr/sbin/ab`, ApacheBench)이 있다.
+- `timeout 60 br …` 은 안 된다. 시간 제한은 함수 안에 넣는다: `br(){ timeout 60 agent-browser … "$@"; }`
 
 ## Essential Commands
 
