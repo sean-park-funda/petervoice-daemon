@@ -1704,6 +1704,18 @@ function cdpPortForDir(dir) {
   return 9222;
 }
 
+// 테넌트 요청(호스트 <tenant>.peter-voice.site)의 브라우저 인계 포트 — 요청이 준 dir 이 아니라 그 테넌트 홈의
+// uid 로만 정한다(19000+uid, 테넌트 데몬의 PV_CDP_PORT 와 같은 수). 설치형 웹은 인계 dir 을 보내지 않아(null)
+// cdpPortForDir 가 소유자 포트 9222 로 떨어지므로 테넌트에게는 쓰지 않는다. uid 를 못 읽으면 null(거절).
+// (2026-12-14 지원#255: 테넌트 인계 화면이 검은 채 「서버 브라우저를 다시 시작하는 중」)
+function cdpPortForTenant(tenant) {
+  try {
+    const uid = fs.statSync(path.resolve(tenant.home)).uid;
+    if (Number.isInteger(uid) && uid > 0) return CDP_PORT_BASE + uid;
+  } catch {}
+  return null;
+}
+
 function cdpHttpJson(port, pathName) {
   return new Promise((resolve, reject) => {
     const r = http.get({ host: "127.0.0.1", port, path: pathName, timeout: 3000 }, (resp) => {
@@ -2208,7 +2220,11 @@ const server = http.createServer((req, res) => {
   const reqTenant = tenantFromReq(req);
   const tenantRoot = reqTenant ? path.resolve(reqTenant.home) + path.sep : null;
   if (reqTenant) {
-    if (!pathname.startsWith("/api/docs") && pathname !== "/share") {
+    // 브라우저 인계(프레임·입력)는 테넌트 자기 포트(cdpPortForTenant)로만 가므로 연다 — 막혀 있으면 테넌트 인계 화면이
+    // 영원히 검다(지원#255). 그 밖의 경로는 그대로 닫는다.
+    const tenantBrowserRoute = (pathname === "/api/browser/frame" && req.method === "GET") ||
+      (pathname === "/api/browser/input" && req.method === "POST");
+    if (!pathname.startsWith("/api/docs") && pathname !== "/share" && !tenantBrowserRoute) {
       return json({ error: "shared portal: not available" }, 404);
     }
     const qDir = url.searchParams.get("dir");
@@ -3014,7 +3030,7 @@ document.addEventListener('click', e => {
   else if (pathname === "/api/browser/frame" && req.method === "GET") {
     // 브라우저 인계: 현재 화면 프레임 (JPEG base64) + 뷰포트/URL
     (async () => {
-      const port = cdpPortForDir(url.searchParams.get("dir"));
+      const port = reqTenant ? cdpPortForTenant(reqTenant) : cdpPortForDir(url.searchParams.get("dir"));
       if (!port) return json({ error: "잘못된 dir" }, 403);
       let s;
       try {
@@ -3086,7 +3102,7 @@ document.addEventListener('click', e => {
   else if (pathname === "/api/browser/input" && req.method === "POST") {
     // 브라우저 인계: 입력 전달. 이벤트 내용은 절대 로깅하지 않는다 (자격증명 위생).
     readBody().then(async (body) => {
-      const port = cdpPortForDir(body && body.dir);
+      const port = reqTenant ? cdpPortForTenant(reqTenant) : cdpPortForDir(body && body.dir);
       if (!port) return json({ error: "잘못된 dir" }, 403);
       const s = await cdpConnect(port, (body && body.url) || "");
       const events = Array.isArray(body.events) ? body.events.slice(0, 20) : [];
