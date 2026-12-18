@@ -1268,12 +1268,15 @@ def rewrite_for_voice(text: str) -> str:
 
 # Codex 모델별 지원 effort — 웹 lib/modelCatalog.ts 의 동일 표와 맞춘다.
 # (코덱스 CLI 가 서버에서 받아오는 ~/.codex/models_cache.json 기준)
-_CODEX_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"]
+# persistent(2026-12-18, GPT-6.3 Astra 부터): 「오래 걸리는 일을 계속 붙잡는」 단계. 순서의 맨 끝에 둬서, 이 단계가 없는 모델에서는
+# 한 단계씩 내려 ultra · max 로 돈다. 턴 길이는 강도와 무관하게 데몬 제한(출력 없는 시간 · 전체 시간)이 그대로 끊는다.
+_CODEX_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
 _CODEX_FULL = ["low", "medium", "high", "xhigh", "max", "ultra"]
+_CODEX_PERSISTENT = _CODEX_FULL + ["persistent"]
 _CODEX_NO_ULTRA = ["low", "medium", "high", "xhigh", "max"]
 _CODEX_BASIC = ["low", "medium", "high", "xhigh"]
 CODEX_MODEL_EFFORTS = {
-    "gpt-6.3-astra": _CODEX_FULL,   # 2026-12-18 웹 목록 등재분 — 서버 목록의 새 effort `persistent` 는 아직 안 받는다(_CODEX_EFFORT_ORDER 에 없으면 버려진다)
+    "gpt-6.3-astra": _CODEX_PERSISTENT,   # 2026-12-18 웹 목록 등재분 — 서버 목록(models_cache.json)에 persistent 가 있는 첫 모델
     "gpt-6.2-astra": _CODEX_FULL,   # 2026-11-18 웹 목록 등재분 — effort 표는 GPT-6 Astra 와 같다고 둔다(웹과 같은 가정)
     "gpt-6.2-sol": _CODEX_FULL,
     "gpt-6.1-terra": _CODEX_FULL,   # 2026-12-18 웹 목록 등재분
