@@ -936,7 +936,14 @@ function docsScopeRoot(dir, tenant) {
     const root = path.resolve(CLOUD_USERS_ROOT);
     return path.join(root, path.relative(root, dir).split(path.sep)[0]);
   }
-  return tenant ? path.resolve(tenant.home) : null;
+  return tenant && tenant.home ? path.resolve(tenant.home) : null;
+}
+
+// member 요청의 폴더 뿌리(실경로 검사용). tenant 자리에는 tenantFromReq(req) 결과가 오거나, member 요청이면
+// 거기에 memberRoot 를 더한 것(요청 진입부의 docScope)이 온다 — 홈이 없는 주인 범위의 member 는 { memberRoot } 뿐이다.
+// 있으면 폴더 안의 바로가기(심볼릭 링크)가 그 폴더 밖을 가리킬 때 읽지도 쓰지도 않는다. 테넌트 홈 검사에 더해지는 것이지 대신하지 않는다.
+function memberRootOf(tenant) {
+  return tenant && tenant.memberRoot ? tenant.memberRoot : null;
 }
 
 // Real path of p. For a path that does not exist yet (upload / mkdir targets) the deepest existing
@@ -969,7 +976,7 @@ function realInside(root, target) {
 // "/x/docs-other") and, in tenant/cloud scope, really inside the scope root.
 function docsPathOk(base, full, tenant) {
   if (full !== base && !full.startsWith(withSep(base))) return false;
-  return realInside(docsScopeRoot(base, tenant), full);
+  return realInside(docsScopeRoot(base, tenant), full) && realInside(memberRootOf(tenant), full);
 }
 
 // fs.cpSync(recursive) merges into an existing destination and follows symlinks nested in it,
@@ -992,7 +999,7 @@ function validateDocsDir(dir, tenant) {
     return realInside(docsScopeRoot(resolved), resolved) ? resolved : null;
   }
   // 테넌트 요청: 그 유저 홈 하위(실경로)만 — multipart dir / targetDir 는 진입부 초크포인트를 거치지 않는다
-  if (tenant) return realInside(docsScopeRoot(resolved, tenant), resolved) ? resolved : null;
+  if (tenant && tenant.home) return realInside(docsScopeRoot(resolved, tenant), resolved) ? resolved : null;
   // path traversal 방지: 홈 디렉토리 하위만 허용
   // (공유 맥 모드에선 레지스트리의 테넌트 홈도 허용 — 테넌트별 격리는 서버 진입부
   // 초크포인트가 강제하고, 여긴 머신 경계 방어)
@@ -1047,6 +1054,7 @@ function apiDocsList(docsDir, tenant) {
   const foldersMap = {}; // relPath → folder doc
   const rootDocs = [];
   const scopeRoot = docsScopeRoot(validated, tenant);
+  const memberRoot = memberRootOf(tenant);
 
   function scan(dir, prefix, parentId) {
     try {
@@ -1062,8 +1070,8 @@ function apiDocsList(docsDir, tenant) {
       for (const entry of sorted) {
         const fullPath = path.join(dir, entry.name);
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-        // tenant/cloud: a link that leaves the scope root is not listed (never stat it, never descend)
-        if (scopeRoot && entry.isSymbolicLink() && !realInside(scopeRoot, fullPath)) continue;
+        // tenant/cloud/member: a link that leaves the scope root is not listed (never stat it, never descend)
+        if ((scopeRoot || memberRoot) && entry.isSymbolicLink() && !(realInside(scopeRoot, fullPath) && realInside(memberRoot, fullPath))) continue;
 
         if (entry.isDirectory()) {
           const folder = {
@@ -1175,6 +1183,12 @@ const MIME_TYPES = {
   ".py": "text/plain", ".js": "text/plain", ".ts": "text/plain",
   ".html": "text/html", ".htm": "text/html",
 };
+
+// 브라우저가 포탈 주소에서 문서로 열어 스크립트를 돌리는 형식 — 올리기만 되는 member 토큰(can "u")은 못 올린다.
+const MEMBER_ACTIVE_EXTS = new Set([
+  ...Object.entries(MIME_TYPES).filter(([, t]) => /html|svg|xml/.test(t)).map(([e]) => e),
+  ".xhtml", ".xht", ".shtml", ".svgz", ".xml", ".xsl", ".xslt", ".mht", ".mhtml",
+]);
 
 // opts.range: 요청의 Range 헤더 (부분 전송 → PDF 첫 페이지·비디오 시크가 즉시 뜬다)
 // opts.download: true 면 Content-Disposition: attachment (브라우저가 곧장 디스크로 저장)
@@ -1908,8 +1922,18 @@ async function cdpDispatchEvent(session, ev) {
 // TODO(2026-08-19 이후): 구버전 공유 링크(7일 TTL)가 전부 만료되면 쿼리 토큰의
 // scope 부재를 거부로 전환 (docs/plans/meeting-weakness-fix-plan.md 2-A 3단계).
 const SHARE_SCOPE_PATHS = new Set(["/share", "/api/docs/file"]);
+// 전체 권한 토큰인가: 범위 없음(구버전) 또는 "portal". 터미널처럼 verifyAuth 밖에서 토큰을 직접 확인하는 자리에서 쓴다 —
+// 서명만 보면 공유 링크 토큰(scope="share", 7일, 밖으로 나간다)으로도 터미널이 열린다.
+function jwtIsFullScope(payload) {
+  return !!payload && (!payload.scope || payload.scope === "portal");
+}
 function jwtScopeAllows(payload, req) {
-  if (!payload || payload.scope !== "share") return true;
+  if (!payload) return true;
+  // 원 열쇠(api_key)로 서명된 토큰이 가질 수 있는 범위는 없음(구버전) · "portal" · "share" 셋뿐이다.
+  // "member" 는 파생 열쇠로만 받는다(verifyMemberJwt). 그 밖의 모르는 범위는 닫힌 쪽으로 — 예전에는
+  // 모르는 범위가 전부 통과해서, 좁히려고 만든 새 토큰이 옛 검사에서는 전체 권한이 됐다.
+  if (payload.scope && payload.scope !== "portal" && payload.scope !== "share") return false;
+  if (payload.scope !== "share") return true;
   const urlObj = new URL(req.url, "http://localhost");
   if (!SHARE_SCOPE_PATHS.has(urlObj.pathname)) return false;
   if (payload.dir) {
@@ -1917,6 +1941,59 @@ function jwtScopeAllows(payload, req) {
     if (!qDir || path.resolve(qDir) !== path.resolve(payload.dir)) return false;
   }
   return true;
+}
+
+// ── member 토큰: 주인의 포탈에 들어오는 다른 사람(팀원 · 조직 멤버 · 방만 초대받은 사람) ──
+// 문서 폴더 하나(dir)와 권한(can)에 묶인다. 계획: peter-voice docs/plans/2026-12-14-branch-scoped-invite.md 턴 3.
+//  - 서명 열쇠는 api_key 그대로가 아니라 거기서 파생한 값이다. 이 코드가 없는 옛 판 포탈은 서명을
+//    확인하지 못해 401 을 낸다 — 포탈 판을 몰라도 닫힌 쪽으로 실패한다(옛 판은 모르는 scope 를 통과시켰다).
+//  - 할 수 있는 일은 아래 허용 목록이 전부다. 목록에 없는 경로 · 메서드는 거절한다.
+//  - dir 은 토큰의 dir 과 같은 값만(하위 폴더도 dir 로는 못 준다 — 하위는 path 로 간다).
+//  - 세션 쿠키로 바꿀 수 없다: ?auth= 는 원 열쇠로만 확인한다(handleAuthCallback).
+//  - 폴더 안의 바로가기(심볼릭 링크)가 폴더 밖을 가리키면 따라가지 않는다(links:"follow" 토큰만 지금처럼 따라간다).
+//  - can "u" 는 새 파일만: 있는 파일을 덮지 못하고, 브라우저가 실행하는 형식(html · svg)은 못 올린다.
+const MEMBER_KEY_LABEL = "pv-member-v1";
+const MEMBER_MAX_TTL = 3600; // 웹은 5분짜리를 준다. 남은 수명이 이보다 긴 토큰은 받지 않는다.
+const MEMBER_CAN = { r: 1, u: 2, w: 3 }; // r 읽기 · u 읽기+올리기 · w 편집 전부
+const MEMBER_ROUTES = {
+  "GET /api/docs": "r", "GET /api/docs/read": "r", "GET /api/docs/file": "r", "GET /api/docs/search": "r",
+  "POST /api/docs/upload": "u",
+  "POST /api/docs/write": "w", "POST /api/docs/mkdir": "w", "POST /api/docs/move": "w",
+  "POST /api/docs/copy": "w", "POST /api/docs/delete": "w",
+};
+function memberKeyOf(apiKey) {
+  return crypto.createHmac("sha256", apiKey).update(MEMBER_KEY_LABEL).digest("hex");
+}
+function verifyMemberJwt(token, apiKey) {
+  if (!token || !apiKey || typeof token !== "string") return null;
+  const p = verifyJwt(token, memberKeyOf(apiKey));
+  if (!p || p.scope !== "member") return null;
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof p.exp !== "number" || !(p.exp > now) || p.exp - now > MEMBER_MAX_TTL) return null;
+  if (typeof p.dir !== "string" || !path.isAbsolute(p.dir)) return null;
+  // typeof 먼저: 배열 ["w"] 는 키로 쓰이면 "w" 로 읽힌다
+  if (typeof p.can !== "string" || !Object.prototype.hasOwnProperty.call(MEMBER_CAN, p.can)) return null;
+  // links: 없으면 폴더 안의 바로가기가 폴더 밖을 가리킬 때 따라가지 않는다(실경로 검사). "follow" 만 예외 —
+  // 지금의 팀원처럼 주인이 건 바로가기를 그대로 여는 토큰. 모르는 값은 받지 않는다.
+  if (p.links !== undefined && p.links !== "follow") return null;
+  return p;
+}
+// Bearer 로만 받는다. 쿼리 토큰은 주소에 남으므로 파일 서빙(<img> · <video> 는 헤더를 못 붙인다)에만.
+function memberFromReq(req, apiKey) {
+  const auth = req.headers["authorization"];
+  if (auth && auth.startsWith("Bearer ")) {
+    const p = verifyMemberJwt(auth.slice(7), apiKey);
+    if (p) return p;
+  }
+  const u = new URL(req.url, "http://localhost");
+  if (u.pathname === "/api/docs/file" && req.method === "GET") {
+    const p = verifyMemberJwt(u.searchParams.get("token"), apiKey);
+    if (p) return p;
+  }
+  return null;
+}
+function memberDirIs(member, d) {
+  return typeof d === "string" && d !== "" && path.resolve(d) === path.resolve(member.dir);
 }
 
 function verifyAuth(req) {
@@ -1953,6 +2030,9 @@ function verifyAuth(req) {
     const tToken = tUrl.searchParams.get("token");
     const tPayload = tToken ? verifyJwt(tToken, tKey) : null;
     if (tPayload && jwtScopeAllows(tPayload, req)) return true;
+    // member 토큰(이 테넌트의 파생 열쇠) — 맨 끝에서만 본다. 범위는 요청 진입부가 좁힌다(req.pvMember).
+    const tMember = memberFromReq(req, tKey);
+    if (tMember) { req.pvMember = tMember; return true; }
     return false;
   }
 
@@ -2000,6 +2080,10 @@ function verifyAuth(req) {
   const queryToken = urlObj.searchParams.get("token");
   const queryPayload = queryToken ? verifyJwt(queryToken, apiKey) : null;
   if (queryPayload && jwtScopeAllows(queryPayload, req)) return true;
+
+  // 5. member 토큰(파생 열쇠) — 다른 자격이 하나도 없을 때만. 범위는 요청 진입부가 좁힌다(req.pvMember).
+  const member = memberFromReq(req, apiKey);
+  if (member) { req.pvMember = member; return true; }
 
   return MULTI_MODE && isTrustedLocal(req);
 }
@@ -2085,6 +2169,7 @@ function apiDocsSearch(docsDir, query, tenant) {
 
   const results = [];
   const scopeRoot = docsScopeRoot(validated, tenant);
+  const memberRoot = memberRootOf(tenant);
 
   function scan(dir, prefix) {
     if (results.length >= MAX_RESULTS) return;
@@ -2095,8 +2180,8 @@ function apiDocsSearch(docsDir, query, tenant) {
         if (entry.name.startsWith(".")) continue;
         const fullPath = path.join(dir, entry.name);
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-        // tenant/cloud: never read through a link that leaves the scope root
-        if (scopeRoot && entry.isSymbolicLink() && !realInside(scopeRoot, fullPath)) continue;
+        // tenant/cloud/member: never read through a link that leaves the scope root
+        if ((scopeRoot || memberRoot) && entry.isSymbolicLink() && !(realInside(scopeRoot, fullPath) && realInside(memberRoot, fullPath))) continue;
 
         if (entry.isDirectory()) {
           scan(fullPath, relPath);
@@ -2202,6 +2287,20 @@ const server = http.createServer((req, res) => {
     return json({ error: "인증 필요" }, 401);
   }
 
+  // member 토큰 초크포인트: 허용 목록의 경로 · 메서드만, 토큰의 권한(can) 안에서, 토큰의 폴더(dir)로만.
+  // GET 의 dir 은 여기서 본다. POST 의 dir · targetDir 은 readBody 가, 올리기 폼의 dir 은 upload 핸들러가 본다.
+  const member = req.pvMember || null;
+  if (member) {
+    const need = Object.prototype.hasOwnProperty.call(MEMBER_ROUTES, `${req.method} ${pathname}`) ? MEMBER_ROUTES[`${req.method} ${pathname}`] : null;
+    const memberWho = String(member.sub).replace(/[^\w.@-]/g, "_").slice(0, 20); // 로그용 — 줄바꿈 등은 지운다
+    const dirOk = req.method !== "GET" || memberDirIs(member, url.searchParams.get("dir"));
+    if (!need || MEMBER_CAN[member.can] < MEMBER_CAN[need] || !dirOk) {
+      console.log(`[member] denied sub=${memberWho} can=${member.can} ${req.method} ${pathname.slice(0, 80)}`);
+      return json({ error: need && dirOk ? "권한이 없습니다" : "접근 불가 경로" }, 403);
+    }
+    if (req.method !== "GET") console.log(`[member] sub=${memberWho} can=${member.can} ${req.method} ${pathname}`);
+  }
+
   // 클라우드 모드: docs API + 브라우저 인계 + 회의 API만 노출 (공유/사이트/기타 로컬 기능 차단)
   // 회의 API 는 핸들러 내부(meetingCtx)에서 dir 필수 + 유저별 격리를 강제한다.
   if (CLOUD_MODE && !pathname.startsWith("/api/docs") && !pathname.startsWith("/api/browser")
@@ -2219,12 +2318,17 @@ const server = http.createServer((req, res) => {
   // 공유 맥 모드 테넌트 요청: docs API 만 노출 + dir 을 그 유저 홈 하위로 강제 (초크포인트)
   const reqTenant = tenantFromReq(req);
   const tenantRoot = reqTenant ? path.resolve(reqTenant.home) + path.sep : null;
+  // 문서 핸들러에 넘기는 범위: 테넌트 그대로, member 요청이면 거기에 폴더 뿌리를 더한다(links:"follow" 는 더하지 않는다).
+  const docScope = member && member.links !== "follow"
+    ? { ...(reqTenant || {}), memberRoot: path.resolve(member.dir) }
+    : reqTenant;
   if (reqTenant) {
     // 브라우저 인계(프레임·입력)는 테넌트 자기 포트(cdpPortForTenant)로만 가므로 연다 — 막혀 있으면 테넌트 인계 화면이
     // 영원히 검다(지원#255). 그 밖의 경로는 그대로 닫는다.
     const tenantBrowserRoute = (pathname === "/api/browser/frame" && req.method === "GET") ||
       (pathname === "/api/browser/input" && req.method === "POST");
-    if (!pathname.startsWith("/api/docs") && pathname !== "/share" && !tenantBrowserRoute) {
+    if (!pathname.startsWith("/api/docs") && pathname !== "/share" && !tenantBrowserRoute
+        && pathname !== "/api/auth/sessions/clear") {
       return json({ error: "shared portal: not available" }, 404);
     }
     const qDir = url.searchParams.get("dir");
@@ -2236,9 +2340,16 @@ const server = http.createServer((req, res) => {
   // Read body helper
   const readBody = () => new Promise((resolve) => {
     let body = "";
-    req.on("data", c => body += c);
+    let tooBig = false;
+    req.on("data", c => {
+      if (tooBig) return;
+      body += c;
+      // member 토큰의 JSON 본문은 25MB 까지 (문서 쓰기 본문. 넘으면 버리고 400)
+      if (member && body.length > 25 * 1024 * 1024) { tooBig = true; body = ""; }
+    });
     req.on("end", () => {
       try {
+        if (tooBig) return resolve({});
         const parsed = JSON.parse(body);
         // 클라우드 모드: body.dir 도 중앙 검증 — 무효면 dir 제거 (핸들러가 400 처리)
         if (CLOUD_MODE && parsed && parsed.dir && !validateDocsDir(parsed.dir)) {
@@ -2247,6 +2358,14 @@ const server = http.createServer((req, res) => {
         // 공유 맥 모드: body.dir 도 테넌트 홈 하위 강제
         if (reqTenant && parsed && parsed.dir && !path.resolve(parsed.dir).startsWith(tenantRoot)) {
           delete parsed.dir;
+        }
+        // member 토큰: 본문의 dir · targetDir 은 토큰의 폴더와 같아야 한다 — 다르면 지운다(핸들러가 400).
+        // 객체가 아닌 본문(null · 배열 · 글자)은 빈 객체로 — 핸들러의 구조 분해가 던지지 않게.
+        if (member) {
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return resolve({});
+          for (const k of ["dir", "targetDir"]) {
+            if (parsed[k] != null && !memberDirIs(member, parsed[k])) delete parsed[k];
+          }
         }
         resolve(parsed);
       } catch { resolve({}); }
@@ -2267,7 +2386,7 @@ const server = http.createServer((req, res) => {
     const capHeaderKey = req.headers["x-api-key"];
     const capToken = url.searchParams.get("token");
     const capAuthed = (capHeaderKey && capHeaderKey === capCfg.api_key) ||
-      (capToken && verifyJwt(capToken, capCfg.api_key));
+      (capToken && jwtIsFullScope(verifyJwt(capToken, capCfg.api_key)));
     if (!capAuthed) { res.writeHead(401); res.end("Unauthorized"); return; }
     const project = url.searchParams.get("project") || "general";
     const branch = url.searchParams.get("branch") || null;
@@ -2311,20 +2430,20 @@ const server = http.createServer((req, res) => {
     const q = url.searchParams.get("q");
     if (!dir) return json({ error: "dir 파라미터 필요" }, 400);
     if (!q) return json({ results: [], total: 0 });
-    json(apiDocsSearch(dir, q, reqTenant));
+    json(apiDocsSearch(dir, q, docScope));
   }
   // Docs API: /api/docs — 문서 목록 (dir 쿼리 파라미터)
   else if (pathname === "/api/docs" && req.method === "GET") {
     const dir = url.searchParams.get("dir");
     if (!dir) return json({ error: "dir 파라미터 필요" }, 400);
-    json(apiDocsList(dir, reqTenant));
+    json(apiDocsList(dir, docScope));
   }
   // Docs API: /api/docs/read — 문서 내용 (dir + path 쿼리 파라미터)
   else if (pathname === "/api/docs/read" && req.method === "GET") {
     const dir = url.searchParams.get("dir");
     const docPath = url.searchParams.get("path");
     if (!dir || !docPath) return json({ error: "dir, path 파라미터 필요" }, 400);
-    json(apiDocsRead(dir, docPath, reqTenant));
+    json(apiDocsRead(dir, docPath, docScope));
   }
   // Docs API: /api/docs/file — 바이너리 파일 서빙
   else if (pathname === "/api/docs/file" && req.method === "GET") {
@@ -2334,7 +2453,7 @@ const server = http.createServer((req, res) => {
     serveDocsFile(res, dir, filePath, {
       range: req.headers.range,
       download: url.searchParams.get("download") === "1",
-      tenant: reqTenant,
+      tenant: docScope,
     });
   }
   // Docs API: /api/docs/mkdir — 폴더 생성
@@ -2342,17 +2461,29 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, name } = body;
       if (!dir || !name) return json({ error: "dir, name 필요" }, 400);
-      json(apiDocsMkdir(dir, name, reqTenant));
+      json(apiDocsMkdir(dir, name, docScope));
     });
   }
   // Docs API: /api/docs/upload — 파일 업로드 (스트리밍 + 청크 지원)
   else if (pathname === "/api/docs/upload" && req.method === "POST") {
     const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1GB (2026-08-27 Sean: 본인 환경이라 상한 완화, 500MB→1GB)
     parseMultipartStreaming(req, MAX_FILE_SIZE).then(({ fields, file }) => {
-      if (!fields.dir || !file) return json({ error: "dir, file 필요" }, 400);
-      const validated = validateDocsDir(fields.dir, reqTenant);
+      if (!fields.dir || !file) { if (file && file.tempPath) try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "dir, file 필요" }, 400); }
+      // member 토큰: 폼의 dir 은 토큰의 폴더와 같아야 한다 (폼은 진입부 초크포인트 · readBody 를 거치지 않는다)
+      const validated = (member && !memberDirIs(member, fields.dir)) ? null : validateDocsDir(fields.dir, docScope);
       if (!validated) { if (file.tempPath) try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "접근 불가 경로" }, 403); }
       const subpath = fields.path || "";
+      // member can "u"(올리기만): 있는 파일을 덮지 못하고, 브라우저가 포탈 주소에서 실행하는 형식은 못 올린다
+      // (주인이 그 파일을 열면 주인의 세션으로 스크립트가 돈다). "w" 는 지금의 편집자와 같다.
+      const uploadOnly = !!member && member.can === "u";
+      const uploadRefusal = (targetPath) => {
+        if (!uploadOnly) return null;
+        if (MEMBER_ACTIVE_EXTS.has(path.extname(targetPath).toLowerCase())) return "이 형식의 파일은 올릴 수 없습니다";
+        // lstat 이 던지면(경로 중간이 파일 = ENOTDIR 등) 올릴 수 없는 자리다 — 통과시키지 않는다
+        try { if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) return "같은 이름의 파일이 이미 있습니다"; }
+        catch { return "올릴 수 없는 경로입니다"; }
+        return null;
+      };
 
       // ── 청크 업로드 모드 ──
       if (fields.uploadId) {
@@ -2360,7 +2491,9 @@ const server = http.createServer((req, res) => {
         const totalChunks = parseInt(fields.totalChunks || "1");
         const chunkDir = path.join(os.tmpdir(), "pv-chunks");
         fs.mkdirSync(chunkDir, { recursive: true });
-        const chunkFile = path.join(chunkDir, `${fields.uploadId}.part`);
+        // member 의 조각은 이름을 따로 쓴다 — 남(주인 · 다른 사람)이 올리는 중인 조각에 덧붙이지 못하게
+        const chunkOwner = member ? "m" + crypto.createHash("sha256").update(`${member.sub}\n${member.dir}`).digest("hex").slice(0, 16) + "-" : "";
+        const chunkFile = path.join(chunkDir, `${chunkOwner}${fields.uploadId}.part`);
         // uploadId is client input: it must name a file directly inside chunkDir (no "/" or "..")
         if (path.dirname(chunkFile) !== chunkDir) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "잘못된 uploadId" }, 400); }
         try {
@@ -2374,7 +2507,9 @@ const server = http.createServer((req, res) => {
           const targetDir = subpath ? path.join(validated, path.dirname(subpath)) : validated;
           const fileName = subpath ? path.basename(subpath) : file.filename;
           const targetPath = path.resolve(targetDir, fileName);
-          if (!docsPathOk(validated, targetPath, reqTenant)) { fs.unlinkSync(chunkFile); return json({ error: "접근 불가 경로" }, 403); }
+          if (!docsPathOk(validated, targetPath, docScope)) { fs.unlinkSync(chunkFile); return json({ error: "접근 불가 경로" }, 403); }
+          const chunkRefusal = uploadRefusal(targetPath);
+          if (chunkRefusal) { fs.unlinkSync(chunkFile); return json({ error: chunkRefusal }, 409); }
           fs.mkdirSync(targetDir, { recursive: true });
           fs.renameSync(chunkFile, targetPath);
           return json({ ok: true, path: path.relative(validated, targetPath), size: stat.size });
@@ -2388,7 +2523,9 @@ const server = http.createServer((req, res) => {
       const targetDir = subpath ? path.join(validated, path.dirname(subpath)) : validated;
       const fileName = subpath ? path.basename(subpath) : file.filename;
       const targetPath = path.resolve(targetDir, fileName);
-      if (!docsPathOk(validated, targetPath, reqTenant)) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "접근 불가 경로" }, 403); }
+      if (!docsPathOk(validated, targetPath, docScope)) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: "접근 불가 경로" }, 403); }
+      const refusal = uploadRefusal(targetPath);
+      if (refusal) { try { fs.unlinkSync(file.tempPath); } catch {} return json({ error: refusal }, 409); }
       try {
         fs.mkdirSync(targetDir, { recursive: true });
         fs.renameSync(file.tempPath, targetPath);
@@ -2599,18 +2736,19 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, filePath, targetDir, targetPath: tp } = body;
       if (!dir || !filePath || !targetDir) return json({ error: "dir, filePath, targetDir 필요" }, 400);
-      const srcBase = validateDocsDir(dir, reqTenant);
-      const dstBase = validateDocsDir(targetDir, reqTenant);
+      const srcBase = validateDocsDir(dir, docScope);
+      const dstBase = validateDocsDir(targetDir, docScope);
       if (!srcBase || !dstBase) return json({ error: "접근 불가 경로" }, 403);
       // cloud: source and destination must be the same user's folder (targetDir is not pinned by the web proxy)
       const scopeRoot = docsScopeRoot(srcBase, reqTenant);
       if (scopeRoot !== docsScopeRoot(dstBase, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       const srcFull = path.resolve(srcBase, filePath);
       const dstFull = path.resolve(dstBase, tp || filePath);
-      if (!docsPathOk(srcBase, srcFull, reqTenant) || !docsPathOk(dstBase, dstFull, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(srcBase, srcFull, docScope) || !docsPathOk(dstBase, dstFull, docScope)) return json({ error: "접근 불가 경로" }, 403);
+      if (member && (srcFull === srcBase || dstFull === dstBase)) return json({ error: "접근 불가 경로" }, 403); // 폴더 뿌리 자체는 대상이 아니다
       if (!fs.existsSync(srcFull)) return json({ error: "원본 없음" }, 404);
       try {
-        if (!copyDestOk(scopeRoot, srcFull, dstFull)) return json({ error: "접근 불가 경로" }, 403);
+        if (!copyDestOk(scopeRoot, srcFull, dstFull) || !copyDestOk(memberRootOf(docScope), srcFull, dstFull)) return json({ error: "접근 불가 경로" }, 403);
         fs.mkdirSync(path.dirname(dstFull), { recursive: true });
         fs.cpSync(srcFull, dstFull, { recursive: true });
         json({ ok: true, dest: path.relative(dstBase, dstFull) });
@@ -2622,14 +2760,15 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, filePath, targetDir, targetPath: tp } = body;
       if (!dir || !filePath || !targetDir) return json({ error: "dir, filePath, targetDir 필요" }, 400);
-      const srcBase = validateDocsDir(dir, reqTenant);
-      const dstBase = validateDocsDir(targetDir, reqTenant);
+      const srcBase = validateDocsDir(dir, docScope);
+      const dstBase = validateDocsDir(targetDir, docScope);
       if (!srcBase || !dstBase) return json({ error: "접근 불가 경로" }, 403);
       // cloud: source and destination must be the same user's folder (targetDir is not pinned by the web proxy)
       if (docsScopeRoot(srcBase, reqTenant) !== docsScopeRoot(dstBase, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
       const srcFull = path.resolve(srcBase, filePath);
       const dstFull = path.resolve(dstBase, tp || filePath);
-      if (!docsPathOk(srcBase, srcFull, reqTenant) || !docsPathOk(dstBase, dstFull, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(srcBase, srcFull, docScope) || !docsPathOk(dstBase, dstFull, docScope)) return json({ error: "접근 불가 경로" }, 403);
+      if (member && (srcFull === srcBase || dstFull === dstBase)) return json({ error: "접근 불가 경로" }, 403); // 폴더 뿌리 자체는 대상이 아니다
       if (!fs.existsSync(srcFull)) return json({ error: "원본 없음" }, 404);
       try {
         fs.mkdirSync(path.dirname(dstFull), { recursive: true });
@@ -2643,10 +2782,11 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, filePath } = body;
       if (!dir) return json({ error: "dir 필요" }, 400);
-      const base = validateDocsDir(dir, reqTenant);
+      const base = validateDocsDir(dir, docScope);
       if (!base) return json({ error: "접근 불가 경로" }, 403);
       const full = (filePath === '' || filePath == null) ? base : path.resolve(base, filePath);
-      if (!docsPathOk(base, full, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(base, full, docScope)) return json({ error: "접근 불가 경로" }, 403);
+      if (member && full === base) return json({ error: "접근 불가 경로" }, 403); // member 는 폴더 뿌리 자체를 못 지운다
       if (!fs.existsSync(full)) return json({ error: "파일 없음" }, 404);
       try {
         fs.rmSync(full, { recursive: true, force: true });
@@ -2659,10 +2799,10 @@ const server = http.createServer((req, res) => {
     readBody().then(body => {
       const { dir, path: filePath, content } = body;
       if (!dir || !filePath || content == null) return json({ error: "dir, path, content 필요" }, 400);
-      const base = validateDocsDir(dir, reqTenant);
+      const base = validateDocsDir(dir, docScope);
       if (!base) return json({ error: "접근 불가 경로" }, 403);
       const full = path.resolve(base, filePath);
-      if (!docsPathOk(base, full, reqTenant)) return json({ error: "접근 불가 경로" }, 403);
+      if (!docsPathOk(base, full, docScope)) return json({ error: "접근 불가 경로" }, 403);
       try {
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content, "utf-8");
@@ -2851,6 +2991,24 @@ const server = http.createServer((req, res) => {
     }).catch(e => json({ error: e.message }, 400));
   }
   // Encryption: /api/encryption-key — 브라우저에 암호화 키 전달 (localhost only)
+  // POST /api/auth/sessions/clear — 이 포탈(테넌트 호스트면 그 테넌트)의 세션 쿠키를 전부 비운다.
+  // 웹이 한 주인의 팀원 토큰을 member 로 바꿀 때 한 번 부른다: 그 전에 만들어진 7일짜리 전체 권한 세션이
+  // 남아 있으면 토큰을 좁혀도 소용이 없다. 원 열쇠(X-Api-Key)로만 — 쿠키 · JWT · 로컬 신뢰로는 못 부른다.
+  else if (pathname === "/api/auth/sessions/clear" && req.method === "POST") {
+    const clearKey = reqTenant ? tenantApiKey(reqTenant) : loadConfig().api_key;
+    const given = req.headers["x-api-key"];
+    const givenBuf = Buffer.from(typeof given === "string" ? given : ""), keyBuf = Buffer.from(clearKey || "");
+    const sameKey = keyBuf.length > 0 && givenBuf.length === keyBuf.length && crypto.timingSafeEqual(givenBuf, keyBuf);
+    if (!sameKey) return json({ error: "X-Api-Key 필요" }, 403);
+    const scopeName = reqTenant ? reqTenant.name : null;
+    let cleared = 0;
+    for (const [tok, s] of sessions) {
+      if ((s.tenant || null) === scopeName) { sessions.delete(tok); cleared++; }
+    }
+    if (cleared) saveSessions();
+    console.log(`[auth] sessions cleared: ${cleared}${scopeName ? ` (tenant ${scopeName})` : ""}`);
+    json({ ok: true, cleared });
+  }
   else if (pathname === "/api/encryption-key" && req.method === "GET") {
     const keyPath = path.join(os.homedir(), ".claude-daemon", "encryption.key");
     if (!fs.existsSync(keyPath)) {
@@ -2876,7 +3034,7 @@ const server = http.createServer((req, res) => {
     if (!docsPathOk(validated, fullPath, reqTenant) || !fs.existsSync(fullPath)) { res.writeHead(404); res.end("Not found"); return; }
 
     const ext = path.extname(fullPath).toLowerCase();
-    const title = path.basename(filePath, ext);
+    const title = path.basename(filePath, ext).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     const isMarkdown = [".md", ".mdx"].includes(ext);
     const isCode = [".js",".ts",".jsx",".tsx",".py",".rb",".go",".rs",".java",".c",".cpp",".h",".sh",".sql",".json",".yaml",".yml",".toml",".css",".html",".xml"].includes(ext);
     const isImage = [".png",".jpg",".jpeg",".gif",".webp",".svg",".bmp"].includes(ext);
@@ -2951,7 +3109,7 @@ ${isMarkdown ? `
 ${isMarkdown
   ? `<div id="md" class="markdown-body"></div>
 <script>
-const raw = ${JSON.stringify(content)};
+const raw = ${JSON.stringify(content).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")};
 document.getElementById('md').innerHTML = marked.parse(raw);
 // Mermaid 다이어그램 렌더링
 mermaid.initialize({ startOnLoad: false, theme: 'default' });
@@ -3216,8 +3374,9 @@ if (ptyModule && WebSocketServer) {
     const config = loadConfig();
     const headerKey = req.headers["x-api-key"];
     const wsToken = url.searchParams.get("token");
+    // 서명만이 아니라 범위도 본다: 공유 링크 토큰(scope="share")은 같은 열쇠로 서명되지만 터미널을 열 수 없다.
     const wsAuthed = (headerKey && headerKey === config.api_key) ||
-      (wsToken && verifyJwt(wsToken, config.api_key));
+      (wsToken && jwtIsFullScope(verifyJwt(wsToken, config.api_key)));
     if (!wsAuthed) {
       ws.send(JSON.stringify({ type: "error", message: "Unauthorized" }));
       ws.close();
