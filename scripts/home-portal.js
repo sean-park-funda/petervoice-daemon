@@ -1767,6 +1767,11 @@ async function cdpDispatchEvent(session, ev) {
 // TODO(2026-08-19 이후): 구버전 공유 링크(7일 TTL)가 전부 만료되면 쿼리 토큰의
 // scope 부재를 거부로 전환 (docs/plans/meeting-weakness-fix-plan.md 2-A 3단계).
 const SHARE_SCOPE_PATHS = new Set(["/share", "/api/docs/file"]);
+// 전체 권한 토큰인가: 범위 없음(구버전) 또는 "portal". 터미널처럼 verifyAuth 밖에서 토큰을 직접 확인하는 자리에서 쓴다 —
+// 서명만 보면 공유 링크 토큰(scope="share", 7일, 밖으로 나간다)으로도 터미널이 열린다. (main b137140 과 같은 수정)
+function jwtIsFullScope(payload) {
+  return !!payload && (!payload.scope || payload.scope === "portal");
+}
 function jwtScopeAllows(payload, req) {
   if (!payload || payload.scope !== "share") return true;
   const urlObj = new URL(req.url, "http://localhost");
@@ -2109,7 +2114,7 @@ const server = http.createServer((req, res) => {
     const capHeaderKey = req.headers["x-api-key"];
     const capToken = url.searchParams.get("token");
     const capAuthed = (capHeaderKey && capHeaderKey === capCfg.api_key) ||
-      (capToken && verifyJwt(capToken, capCfg.api_key));
+      (capToken && jwtIsFullScope(verifyJwt(capToken, capCfg.api_key)));
     if (!capAuthed) { res.writeHead(401); res.end("Unauthorized"); return; }
     const project = url.searchParams.get("project") || "general";
     const branch = url.searchParams.get("branch") || null;
@@ -3046,7 +3051,7 @@ if (ptyModule && WebSocketServer) {
     const headerKey = req.headers["x-api-key"];
     const wsToken = url.searchParams.get("token");
     const wsAuthed = (headerKey && headerKey === config.api_key) ||
-      (wsToken && verifyJwt(wsToken, config.api_key));
+      (wsToken && jwtIsFullScope(verifyJwt(wsToken, config.api_key)));
     if (!wsAuthed) {
       ws.send(JSON.stringify({ type: "error", message: "Unauthorized" }));
       ws.close();
