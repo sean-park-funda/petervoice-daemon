@@ -765,6 +765,25 @@ tail -20 ~/.claude-daemon/daemon.log | grep account
 
 ---
 
+### 설정 화면 「Claude 재로그인」 (설정 → 연결) — 2026-12-19 정리
+
+채팅의 「재로그인」과 같은 엔진(`daemon/relogin.py`)을 쓴다. 웹이 `user_status.relogin_state` 에 요청을 적으면 데몬(`daemon/relogin_settings.py`)이 5초마다 보고 `claude auth login` 을 띄워 링크를 돌려준다. 로그인하는 폴더는 기본 계정(계정 자리가 걸려 있으면 그 자리)이다.
+
+- 상태: `requested`(화면) → `starting` → `url_ready`(링크) → `code_submitted`(화면) → `verifying` → `done`/`failed`. `null` 은 유저의 [취소] — 데몬이 띄워 둔 로그인 프로세스를 끝낸다.
+- **방금 누른 쪽이 이긴다**: [재로그인 시작]을 누를 때 앞선 로그인(취소 직후의 것 · 인증 만료로 채팅에 먼저 뜬 것)이 살아 있으면 그것을 끝내고 새 링크를 만든다. 끝낸 것이 채팅 재로그인이면 그 채팅에 「이 채팅에서 진행하던 로그인은 멈췄다」 한 줄이 간다. 서버에 「starting」을 쓰지 못하면(통신 끊김) 앞선 로그인을 끊지 않고 5초 뒤 다시 한다 — 먼저 끊고 새 로그인을 못 띄우면 둘 다 잃는다.
+- **늦은 알림은 쓰지 않는다**: 취소되거나 새 요청으로 바뀐 옛 로그인이 뒤늦게 보내는 링크·결과는 DB 에 쓰지 않는다(로그 `late '…' from a login that was cancelled or replaced — not written`). 새 요청이 죽은 링크나 가짜 「완료」를 받지 않게 하는 장치다.
+- 화면에 보이는 상태는 DB 값 그대로가 아니다(웹 `lib/relogin.ts`): 완료 · 실패는 10분만 보이고, 데몬이 60초 안에 요청을 받아 가지 않으면 「비서가 응답하지 않아요」, 데몬이 쥐고 멈춘 상태(재시작 · 통신 끊김)는 제한 시간이 지나면 실패로 보인다.
+- **클라우드 계정에는 이 버튼이 없다** — 받아 줄 데몬이 없어 채팅의 「재로그인」으로만 한다(화면에 그 한 줄만 보인다).
+- 기기(한 계정 · 여러 기기)의 로그인은 이 화면으로 못 한다. 계정 줄은 본기기 것이다 — 기기는 그 기기 프로젝트의 채팅에서 「재로그인」.
+
+| 증상 | 원인 | 확인 · 해결 |
+|------|------|------|
+| 「비서가 응답하지 않아요」 | 맥이 꺼졌거나 데몬이 멈춤 · 옛 판 데몬이 앞선 로그인(최대 10분)에 묶임 | 데몬 생존(`user_status.last_heartbeat`) → 살아 있으면 채팅에 「재로그인」 |
+| 링크는 떴는데 코드를 넣으면 실패 | 다른 링크(채팅에 온 옛 링크)의 코드 · 10분 경과 · 그 사이 데몬 재시작 | [다시 시도]로 새 링크를 받아 그 링크로 로그인 |
+| 방금 됐는데 화면이 처음 상태 | 완료 표시는 10분만 보인다 | 정상. 데몬 로그 `[relogin] login successful` 로 확인 |
+
+로그: `[relogin-settings] engine started` → `url_ready -> DB` → `code injected` → `done -> DB`. 그 밖에 `new request supersedes an active …`(앞선 로그인을 끝냄), `DB said … but no such login is running here`(재시작 등으로 어긋난 상태를 닫음). 시험: `python3 scripts/test_relogin_settings.py`(가짜 CLI, 실제 로그인은 건드리지 않는다).
+
 ## launchd 관리
 
 ### 시작/중지

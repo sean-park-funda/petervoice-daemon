@@ -239,7 +239,8 @@ def get_relogin_status(user_id: int) -> dict:
     if not api_key:
         return {}
     result = api_request(api_key, "GET", "/api/bot/status", timeout=5)
-    if not result:
+    # 조회 실패(통신·서버 DB 오류)는 {} — 서버는 DB 를 못 읽으면 relogin 칸 없이 답한다. 호출자가 「모름」과 「취소됨(null)」을 가른다
+    if not result or "relogin_state" not in result:
         return {}
     return {
         "relogin_state": result.get("relogin_state"),
@@ -248,12 +249,12 @@ def get_relogin_status(user_id: int) -> dict:
     }
 
 
-def patch_relogin(fields: dict):
-    """user_status 의 relogin 필드 갱신. relogin_code=None 이면 즉시 소거."""
+def patch_relogin(fields: dict) -> bool:
+    """user_status 의 relogin 필드 갱신. relogin_code=None 이면 즉시 소거. 서버가 받았으면 True."""
     api_key = config.get("api_key", "")
     if not api_key:
-        return
-    api_request(api_key, "PATCH", "/api/bot/status", body=fields, timeout=5)
+        return False
+    return api_request(api_key, "PATCH", "/api/bot/status", body=fields, timeout=5) is not None
 
 
 def check_usage_refresh(user_id: int) -> bool:

@@ -102,12 +102,11 @@ os.chmod(fake, 0o755)
 real_cmd = relogin.CLAUDE_CMD
 relogin.CLAUDE_CMD = fake
 fk = relogin.ReloginSession()
-fk._publish_url = lambda: None
-fk._wait_and_verify = lambda fd: None
+fk._publish_url = lambda *a: None
+fk._wait_and_verify = lambda *a: None
 t = threading.Thread(target=fk._spawn_and_capture_url, args=(None,), daemon=True)
 t.start()
-t.join(timeout=20)
-fk._kill_proc()
+t.join(timeout=20)   # 흐름이 끝나면 가짜 CLI 는 스레드가 스스로 끝낸다(finally)
 relogin.CLAUDE_CMD = real_cmd
 shutil.rmtree(fake_dir, ignore_errors=True)
 check("조각난 출력에서 링크 전체를 잡음", fk.url, FAKE_URL)
@@ -120,12 +119,11 @@ if "--live" in sys.argv:
     live._config_dir = tmp
     live._expected_email = "claude2@vibement.kr"
     msgs = []
-    live._publish_url = lambda: msgs.append(live._url_message())
-    live._wait_and_verify = lambda fd: None   # 코드는 넣지 않는다
+    live._publish_url = lambda *a: msgs.append(live._url_message())
+    live._wait_and_verify = lambda *a: None   # 코드는 넣지 않는다
     t = threading.Thread(target=live._spawn_and_capture_url, args=(tmp,), daemon=True)
     t.start()
     t.join(timeout=60)
-    live._kill_proc()
     shutil.rmtree(tmp, ignore_errors=True)
     url = live.url or ""
     check("실제 링크 캡처", bool(url), True)
@@ -170,7 +168,7 @@ def _boom():
 pty.fork = _boom
 g2 = relogin.ReloginSession()
 spawned = []
-g2._run_flow = lambda cd: spawned.append(cd)
+g2._run_flow = lambda cd, gen=None: spawned.append(cd)
 res = g2.start("branch:999", config_dir=TERM_DIR)
 check("ⓑ 터미널 전용 폴더 → start 거절", (res.get("state"), res.get("started"), res.get("label")), ("terminal_only", False, "kim"))
 check("ⓑ 엔진 상태 idle 그대로·플로우 안 띄움", (g2.state, spawned), ("idle", []))
@@ -265,7 +263,7 @@ limits._live_accounts = lambda: {}
 check("ⓕ 정책 없음", (limits.account_policy(TERM_DIR), limits.is_terminal_only(TERM_DIR), limits.account_mismatch_warning(TERM_DIR)), (None, False, None))
 check("ⓕ expected_email None", (relogin.expected_email(None), relogin.expected_email(TERM_DIR)), (None, None))
 check("ⓕ seat_config_dir 모르는 라벨 → None", limits.seat_config_dir("kim"), None)
-g3 = relogin.ReloginSession(); g3._run_flow = lambda cd: None
+g3 = relogin.ReloginSession(); g3._run_flow = lambda cd, gen=None: None
 check("ⓕ start 는 지금처럼 시작", g3.start("general", config_dir=None).get("started"), True); g3.reset()
 limits._live_accounts = real_live_accounts
 limits._live_seat_settings = real_live
