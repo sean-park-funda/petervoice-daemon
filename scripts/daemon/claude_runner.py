@@ -7,6 +7,7 @@ import json
 import time
 import base64
 import hashlib
+import math
 from datetime import datetime, timezone
 import select
 import subprocess
@@ -1296,6 +1297,66 @@ def _codex_home() -> str:
     return os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
 
 
+_CODEX_DAY_MIN = 1440
+
+
+def _finite_number(value) -> bool:
+    """유한한 수인가 — bool · nan · inf 는 아니다 (세션 기록은 남이 쓴 파일이라 값의 꼴을 믿지 않는다)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _codex_usage_windows(rl: dict) -> dict:
+    """rate_limits 의 한도 창(primary · secondary)을 배너의 두 칸(session · week)에 나눠 담는다.
+
+    primary/secondary 라는 자리는 창 길이를 보장하지 않는다. 2026-09 부터 Pro · Business 는 primary 가 7일 창
+    (window_minutes=10080) 하나뿐이고 secondary 가 없다. 무료는 30일 창(43200)이다. 자리로 가르면 7일 창이 「5시간」 칸에 들어간다
+    (2026-12-20 Sean 신고 — 20일인데 5시간 한도 리셋이 22일로 보임).
+    그래서 창 길이로 가른다: 하루 미만 → session 칸, 하루 이상 → week 칸. 두 창이 같은 쪽이면 뒤의 것을 남은 칸에 둔다.
+    길이를 모르는 창은 예전처럼 자리로 담되 길이 칸(*_window_min)을 비운다 — 화면은 길이 칸으로 이름을 붙이므로
+    「5시간」이라고 단정하지 않는다. 값을 버리지는 않는다: 좌석 고르기(codex_seats)가 이 사용률로 기준을 본다.
+    """
+    slots: dict = {"session": None, "week": None}
+    for pos, by_position in (("primary", "session"), ("secondary", "week")):
+        window = rl.get(pos)
+        if not isinstance(window, dict):
+            continue
+        pct = window.get("used_percent")
+        if not _finite_number(pct):
+            continue  # 사용률이 없는 창은 보여 줄 것이 없다 — 칸을 차지하지 않게 한다
+        minutes = window.get("window_minutes")
+        if not _finite_number(minutes) or minutes <= 0:
+            minutes = None
+        want = by_position if minutes is None else ("session" if minutes < _CODEX_DAY_MIN else "week")
+        other = "week" if want == "session" else "session"
+        slot = want if slots[want] is None else (other if slots[other] is None else None)
+        if slot is None:
+            continue
+        resets = window.get("resets_at")
+        reset_iso = None
+        if _finite_number(resets):
+            try:
+                reset_iso = datetime.fromtimestamp(resets, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                reset_iso = None  # 달력 밖의 시각 — 사용률만 남긴다
+        slots[slot] = (round(pct), reset_iso, int(minutes) if minutes is not None else None)
+    out = {}
+    for name in ("session", "week"):
+        pct, reset_iso, minutes = slots[name] or (None, None, None)
+        out[f"{name}_pct"] = pct
+        out[f"{name}_reset"] = reset_iso
+        out[f"{name}_window_min"] = minutes
+    return out
+
+
+def _codex_window_name(minutes) -> str:
+    """로그용 창 이름 — 300 → 5h, 10080 → 7d, 길이를 모르면 ?."""
+    if not _finite_number(minutes) or minutes <= 0:
+        return "?"
+    if minutes < _CODEX_DAY_MIN:
+        return f"{minutes / 60:g}h"
+    return f"{minutes / _CODEX_DAY_MIN:g}d"
+
+
 def _read_codex_usage(session_id: str | None, home: str | None = None) -> tuple[dict | None, dict | None]:
     """코덱스 세션 기록(rollout)에서 한도·토큰 사용량을 읽어 (limits, tokens) 반환.
 
@@ -1305,6 +1366,7 @@ def _read_codex_usage(session_id: str | None, home: str | None = None) -> tuple[
 
     한도에 막혀 턴이 실패한 경우 primary/secondary 가 null 이고
     rate_limit_reached_type 만 채워져 오므로, 그 값을 blocked_reason 으로 넘긴다.
+    창을 두 칸에 나눠 담는 규칙은 _codex_usage_windows (자리가 아니라 창 길이로 가른다).
     """
     if not session_id:
         return None, None
@@ -1324,27 +1386,13 @@ def _read_codex_usage(session_id: str | None, home: str | None = None) -> tuple[
         payload = json.loads(last).get("payload", {})
         rl = payload.get("rate_limits") or {}
         info = payload.get("info") or {}
+        windows = _codex_usage_windows(rl)
     except Exception as e:
         logger.warning(f"[codex] usage read failed: {e}")
         return None, None
 
-    def _pct(window):
-        if not isinstance(window, dict):
-            return None, None
-        pct = window.get("used_percent")
-        resets = window.get("resets_at")
-        reset_iso = None
-        if isinstance(resets, (int, float)):
-            reset_iso = datetime.fromtimestamp(resets, tz=timezone.utc).isoformat()
-        return (round(pct) if isinstance(pct, (int, float)) else None), reset_iso
-
-    session_pct, session_reset = _pct(rl.get("primary"))
-    week_pct, week_reset = _pct(rl.get("secondary"))
     limits = {
-        "session_pct": session_pct,
-        "week_pct": week_pct,
-        "session_reset": session_reset,
-        "week_reset": week_reset,
+        **windows,
         "plan_type": rl.get("plan_type"),
         "blocked_reason": rl.get("rate_limit_reached_type"),
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -1380,8 +1428,12 @@ def _report_codex_usage(api_key: str, project: str, model: str | None, session_i
         except Exception as e:
             logger.warning(f"[codex] token report failed: {e}")
     if limits:
+        shown = [
+            f"{_codex_window_name(limits.get(f'{name}_window_min'))}={limits[f'{name}_pct']}%"
+            for name in ("session", "week") if limits.get(f"{name}_pct") is not None
+        ]
         logger.info(
-            f"[codex] usage{f' seat={seat}' if seat else ''}: 5h={limits.get('session_pct')}% week={limits.get('week_pct')}%"
+            f"[codex] usage{f' seat={seat}' if seat else ''}: " + (" ".join(shown) or "unavailable")
             + (f" BLOCKED={limits['blocked_reason']}" if limits.get("blocked_reason") else "")
         )
 
@@ -1936,8 +1988,12 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         logger.error(f"[{bot_name}] Codex error: {e}")
         return (f"(Codex 실행 오류: {e})", sid, [], False)
     finally:
-        # 성공·실패 어느 쪽으로 끝나든 한도를 갱신한다.
-        _report_codex_usage(api_key, project, model, new_session_id, home=codex_home, seat=seat)
+        # 성공·실패 어느 쪽으로 끝나든 한도를 갱신한다. 한도 보고는 부가 기능이다 — 여기서 예외가 나가면
+        # 턴의 답이 예외로 바뀌고 아래 칸 반납이 건너뛰어진다(2026-12-20 리뷰).
+        try:
+            _report_codex_usage(api_key, project, model, new_session_id, home=codex_home, seat=seat)
+        except Exception as e:
+            logger.warning(f"[codex] usage report raised: {e}")
         try:
             _release_semaphore()
         except ValueError:
