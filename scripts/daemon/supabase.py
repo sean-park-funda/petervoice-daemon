@@ -287,18 +287,24 @@ def check_stop_requested(user_id: int) -> bool:
     return False
 
 
-def get_stop_request(user_id: int) -> dict:
-    """stop 요청 상태 조회 — {"requested": bool, "project": str|None}.
-    project 는 신형 웹이 보내는 대상 프로젝트. 구형 웹(불리언만)이면 None → 모든 턴이 매칭."""
+def get_stop_request(user_id: int, midturn_ids: list | None = None) -> dict:
+    """stop 요청 상태 조회 — {"requested": bool, "project": str|None, "cancel_ids": list}.
+    project 는 신형 웹이 보내는 대상 프로젝트. 구형 웹(불리언만)이면 None → 모든 턴이 매칭.
+    midturn_ids = 실행 중인 턴에 넣었고 아직 안 읽힌 사람 메시지의 id — 그 가운데 유저가 삭제를 누른 것이 cancel_ids 로
+    온다(2026-12-21 · daemon/live_turns.py). 같은 조회에 얹어 요청 수가 늘지 않는다. 옛 웹은 이 값을 주지 않는다(빈 목록)."""
     api_key = config.get("api_key", "")
     if not api_key:
-        return {"requested": False, "project": None}
-    result = api_request(api_key, "GET", "/api/bot/status", timeout=5)
+        return {"requested": False, "project": None, "cancel_ids": []}
+    ids = [i for i in (midturn_ids or []) if isinstance(i, int)][:50]
+    path = "/api/bot/status" + ("?midturn=" + ",".join(str(i) for i in ids) if ids else "")
+    result = api_request(api_key, "GET", path, timeout=5)
     if not result:
-        return {"requested": False, "project": None}
+        return {"requested": False, "project": None, "cancel_ids": []}
+    got = result.get("cancel_ids")
     return {
         "requested": bool(result.get("stop_requested", False)),
         "project": result.get("stop_project") or None,
+        "cancel_ids": [i for i in got if i in ids] if isinstance(got, list) else [],
     }
 
 

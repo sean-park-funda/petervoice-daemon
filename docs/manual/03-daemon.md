@@ -212,6 +212,10 @@ config stream_input: 없음(기본) 또는 true
 - **잃지 않는 장치**: 넣은 메시지는 넣는 순간 처리완료로 적힌다. 에이전트가 읽은 것은 그 턴 답의 `reply_to` 에 들어가고, 못 읽은 채 턴 · 프로세스가 끝난 것은 `_live_requeue` 표시로 대기열에 돌아가 자기 턴으로 돈다. 재시도(과부하 · 컨텍스트 초과 등)로 프로세스를 다시 띄우면 못 읽힌 것을 이어받아 다시 넣는다.
 - **중단**: 웹의 중단은 SIGINT 대신 `control_request interrupt` 로 간다 — 도구만 취소되고 프로세스 · 세션은 남는다. 줄 선 메시지가 있으면 중단 안내 뒤에 이어서 읽는다(「이거 말고 저거」를 치고 중단을 누른 경우). 10초 안에 반응이 없으면 예전처럼 프로세스 그룹을 끝낸다.
 - **웹 표시**: 넣을 때 `POST /api/bot/read {state:"queued"}`, 읽힐 때 `{state:"read"}` → 채팅 말풍선의 「대기 중 → 읽음」. 하트비트 payload 의 `mid_turn_input` 으로 웹이 음성 「지금 말하기」 문구를 가른다.
+- **유저가 지운 「대기 중」 메시지 거두기 (2026-12-21)**: 넣은 글이 안 읽힌 동안 유저가 웹에서 삭제를 누르면, 그 턴의 멈춤 폴러가 2초마다 하는 상태 조회에 「안 읽힌 사람 메시지 id」를 얹어(`GET /api/bot/status?midturn=…`) `cancel_ids` 로 받는다. 데몬은 CLI 에 제어 요청 `cancel_async_message {message_uuid}` 를 보내고(`LiveTurn.cancel`), 답이 `cancelled: true` 면 그 통을 장부에서 빼고 디스크 큐 기록을 지운 뒤 `POST /api/bot/read {state:"cancelled"}` 로 서버의 메시지를 지운다. 같은 통에 같이 탔던 릴레이는 턴이 끝날 때 대기열로 돌아가 자기 턴으로 돈다.
+  - 답이 `false` 면 통은 장부에 그대로 둔다 — 읽히면 평소처럼 「읽음」(메시지는 남는다), 끝내 안 읽히고 턴이 끝나면 대기열로 돌아가고, **그 글의 턴이 시작되기 직전에** 삭제 요청이 걸렸는지 다시 물어 걸렸으면 돌리지 않고 지운다(`live_turns.cancel_requests`). 재시작으로 디스크 기록에서 되살아난 글(`_live_injected` 표시)도 같은 확인을 거친다. (CLI 2.1.353 실험: 턴이 막 끝난 순간에 넣고 곧바로 거두면 `false` 인데도 그 글이 안 도는 수가 있어 `false` 를 「읽힌다」로 단정하지 않는다.)
+  - 웹의 삭제 버튼은 데몬이 「대기 중」과 함께 `cancellable: true` 를 보낸 글에만 생긴다. CLI 가 그 제어 요청을 모른다고 답하면(`unsupported_request`) 그 뒤로는 보내지 않고, 이미 표시한 글에는 `state:"kept"` 로 버튼을 내린다.
+  - 로그: `user deleted waiting message(s) #id — asking the CLI to withdraw` · `waiting message #id withdrawn before it was read (deleted by the user)` · `the CLI did not withdraw a waiting message` · `msg #id was deleted by the user while it waited — not run`
 - **범위**: Claude 엔진의 본 세션 턴만. 팀 세션 · 코덱스 · 제미나이 · 윈도우 · 클라우드 데몬은 현행(다음 턴) 그대로.
 - **순서 보존**: 그 담당에 사람 메시지가 이미 줄 서 있으면 새 메시지를 턴에 먼저 넣지 않고 그 뒤에 세운다. 넣는 일은 한 줄짜리 실행기(`live-inject`)가 도착순으로 한다.
 - 로그: `delivered into the running turn of <담당>` · `[live] <담당>: mid-turn message read after N.Ns (#id)` · `was not read before the turn ended — requeued`

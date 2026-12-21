@@ -121,6 +121,143 @@ time.sleep(0.2)
 check("쓰기가 실패하면 더 받지 않는다", not lt.accepting and lt.inject("y", [{"id": 42}]) is None)
 check("쓰기 실패 전에 받은 글은 안 읽힌 것으로 돌아온다", [live_turns.entry_ids(e) for e in lt.abort()] == [[41]])
 
+print("\n[LiveTurn — 유저가 지운 「대기 중」 메시지 거두기 (2026-12-21)]")
+p = FakeProc()
+lt = live_turns.LiveTurn("t", p)
+lt.first("첫 메시지")
+ua = lt.inject("지울 글", [{"id": 61, "text": "지울 글"}, {"id": 62, "text": "[relay from:x]\n같이 탄 릴레이"}])
+ub = lt.inject("남길 글", [{"id": 63, "text": "남길 글"}])
+uc = lt.inject("자동만", [{"id": 64, "text": "[relay from:y]\n자동"}], auto_only=True)
+p.lines(4)
+check("삭제를 물을 대상은 안 읽힌 통의 사람 메시지뿐이다(같이 탄 릴레이 · 자동만 넣은 통은 아니다)",
+      lt.waiting_human_ids() == [61, 63] and live_turns.human_ids(lt.injected()[2]) == [])
+check("대상이 아닌 id(릴레이 · 모르는 것)로는 요청을 보내지 않는다", lt.cancel([62, 64, 999]) == [] and lt.cancel([]) == [])
+rids = lt.cancel([61])
+check("거두기 제어 요청이 그 통의 uuid 로 쓰였다", len(rids) == 1 and p.lines(1) == [
+    {"type": "control_request", "request_id": rids[0], "request": {"subtype": "cancel_async_message", "message_uuid": ua}}])
+check("답을 기다리는 동안 같은 통에 또 보내지 않는다", lt.cancel([61]) == [])
+gone = lt.cancel_result(rids[0], True)
+check("거뒀으면 그 통을 돌려주고 장부에서 뺀다", gone is not None and live_turns.human_ids(gone) == [61]
+      and [live_turns.entry_ids(e) for e in lt.unread()] == [[63], [64]] and [live_turns.entry_ids(e) for e in lt.injected()] == [[63], [64]])
+check("거둔 통은 따로 남는다(같이 탔던 릴레이를 되돌릴 근거)", [live_turns.entry_ids(e) for e in lt.cancelled()] == [[61, 62]]
+      and lt.cancelled()[0].get("cancelled") is True)
+check("같은 답이 또 와도 아무 일 없다 · 모르는 요청 id 도", lt.cancel_result(rids[0], True) is None and lt.cancel_result("pv-cancel-99", True) is None)
+check("거둔 글은 늦게 읽음이 와도 장부에 없다", lt.mark_read(ua) is None)
+check("사람 글이 하나 남아 있으면 답을 기다리는 사람이 있다", lt.human_injected is True)
+r2 = lt.cancel([63])
+p.lines(1)
+check("못 거뒀으면(false) 통은 그대로 — 안 읽힌 채 남는다", lt.cancel_result(r2[0], False) is None and lt.waiting_human_ids() == [63])
+check("못 거둔 통에 곧바로 다시 보내지 않는다(간격)", lt.cancel([63]) == [])
+lt._entries[ub]["cancel_at"] = 0.0
+r3 = lt.cancel([63])
+check("간격이 지나면 다시 보낸다", len(r3) == 1 and r3 != r2)
+p.lines(1)
+lt.mark_read(ub)
+check("답보다 읽음이 먼저 오면 true 가 와도 거둔 것으로 치지 않는다", lt.cancel_result(r3[0], True) is None and lt.cancelled()[0]["uuid"] == ua)
+check("읽힌 통에는 요청을 보내지 않는다", lt.cancel([63]) == [] and lt.waiting_human_ids() == [])
+p = FakeProc()
+lt = live_turns.LiveTurn("t", p)
+lt.first("첫 메시지")
+ud = lt.inject("세 번 실패할 글", [{"id": 71}])
+p.lines(2)
+for _ in range(live_turns.CANCEL_MAX_TRIES):
+    _r = lt.cancel([71])
+    lt.cancel_result(_r[0], False)
+    lt._entries[ud]["cancel_at"] = 0.0
+check("상한만큼 실패하면 더 보내지 않는다", lt.cancel([71]) == [] and lt.waiting_human_ids() == [71])
+p = FakeProc()
+lt = live_turns.LiveTurn("t", p)
+lt.first("첫 메시지")
+ue = lt.inject("유일한 사람 글", [{"id": 81}])
+p.lines(2)
+check("안 읽힌 글이 있으면 턴이 끝나도 입력을 열어 둔다", lt.try_finish() is False)
+lt.cancel_result(lt.cancel([81])[0], True)
+check("지운 글이 유일한 사람 글이었으면 기다리는 사람이 없고, 더 읽을 것이 없어 입력을 닫을 수 있다",
+      lt.human_injected is False and lt.try_finish() is True and p.eof())
+check("닫힌 창구에서는 거두기를 보내지 않는다", lt.cancel([81]) == [] and lt.waiting_human_ids() == [])
+check("abort 는 지운 글을 안 읽힌 것으로 돌려주지 않는다", lt.abort() == [])
+_was_off = live_turns._cancel_off["off"]
+_lg = _Log() if "_Log" in globals() else None
+check("거두기는 기본으로 된다고 본다", live_turns.cancel_supported() is True)
+live_turns.mark_cancel_unsupported(None)
+check("CLI 가 모른다고 답하면 그 뒤로는 안 된다고 본다", live_turns.cancel_supported() is False)
+live_turns._cancel_off["off"] = _was_off
+_sent = []
+_real_q = live_turns._state_q
+
+
+class _CaptureQ:
+    def put(self, item):
+        _sent.append(item)
+
+
+live_turns._state_q = _CaptureQ()
+_st, live_turns._state_thread = live_turns._state_thread, type("T", (), {"is_alive": lambda self: True})()
+live_turns.post_state([91], "queued", "P", cancellable=True)
+live_turns.post_state([92], "cancelled", "P")
+live_turns.post_state(["x", None], "read", "P")
+live_turns._state_q, live_turns._state_thread = _real_q, _st
+check("상태 보고 — 대기 중에는 「거둘 수 있다」가 같이 가고, 지운 것은 cancelled 로 간다",
+      _sent == [([91], "queued", "P", True), ([92], "cancelled", "P", False)])
+
+print("\n[유저가 지운 글 — 러너가 부르는 두 함수(withdraw · on_control_response)]")
+import daemon.queue as _dq
+_real_post, _real_deq = live_turns.post_state, _dq.dequeue_message
+_w_states, _w_disk = [], []
+live_turns.post_state = lambda ids, state, project, cancellable=False: _w_states.append((list(ids), state, project))
+_dq.dequeue_message = lambda i: _w_disk.append(i)
+_was_off = live_turns._cancel_off["off"]
+
+
+def _cr(rid, subtype="success", cancelled=None, code=None):
+    r = {"subtype": subtype, "request_id": rid}
+    if cancelled is not None:
+        r["response"] = {"cancelled": cancelled}
+    if code:
+        r["error_code"] = code
+    return {"type": "control_response", "response": r}
+
+
+p = FakeProc()
+lt = live_turns.LiveTurn("t", p)
+lt.first("첫 메시지")
+lt.inject("지울 글", [{"id": 101}, {"id": 102, "type": "relay"}])
+lt.inject("남길 글", [{"id": 103}])
+p.lines(3)
+_rid = live_turns.withdraw(lt, [101], "P", None)
+check("withdraw — 지운 글의 통에만 거두기를 보낸다", len(_rid) == 1 and p.lines(1)[0]["request"]["subtype"] == "cancel_async_message")
+check("남의 요청(중단 등)의 답은 건드리지 않는다",
+      live_turns.on_control_response(lt, _cr("pv-interrupt-1"), "P", None) is None and _w_states == [] and _w_disk == [])
+_g = live_turns.on_control_response(lt, _cr(_rid[0], cancelled=True), "P", None)
+check("거뒀다는 답 — 통을 돌려주고, 디스크 기록은 사람 글만 빼고, 서버에 cancelled 로 알린다",
+      _g is not None and live_turns.entry_ids(_g) == [101, 102] and _w_disk == [101] and _w_states == [([101], "cancelled", "P")])
+check("같은 답이 또 와도 두 번 지우지 않는다",
+      live_turns.on_control_response(lt, _cr(_rid[0], cancelled=True), "P", None) is None and len(_w_states) == 1)
+_rid2 = live_turns.withdraw(lt, [103], "P", None)
+p.lines(1)
+check("못 거뒀다는 답(false) — 아무것도 지우지 않고 통은 안 읽힌 채 남는다",
+      live_turns.on_control_response(lt, _cr(_rid2[0], cancelled=False), "P", None) is None
+      and len(_w_states) == 1 and _w_disk == [101] and lt.waiting_human_ids() == [103])
+lt._entries[lt._order[-1]]["cancel_at"] = 0.0
+_rid3 = live_turns.withdraw(lt, [103], "P", None)
+p.lines(1)
+_w_states.clear()
+live_turns.register("t", lt)
+check("CLI 가 그 요청을 모른다고 답하면 — 지우지 않고, 거두기를 끄고, 대기 중인 글의 삭제 표시를 내린다(kept)",
+      live_turns.on_control_response(lt, _cr(_rid3[0], subtype="error", code="unsupported_request"), "P", None) is None
+      and live_turns.cancel_supported() is False and _w_states == [([103], "kept", "t")] and lt.waiting_human_ids() == [103])
+live_turns.unregister("t", lt)
+
+
+class _Boom:
+    def cancel(self, ids):
+        raise RuntimeError("stdin closed")
+
+
+check("withdraw 는 실패해도 예외를 올리지 않는다(멈춤 감시가 같이 죽지 않게)", live_turns.withdraw(_Boom(), [1], "P", None) == [])
+live_turns.post_state, _dq.dequeue_message = _real_post, _real_deq
+live_turns._cancel_off["off"] = _was_off
+
 print("\n[본문 · 창구 등록]")
 t = live_turns.mid_turn_text("하던 거 말고 B 로 해", "[relay from:x]\n참고")
 check("머리말 + 유저 글 + 같이 온 자동 메시지", t.startswith(live_turns.MID_TURN_HEADER) and "하던 거 말고 B 로 해" in t
@@ -298,7 +435,24 @@ worker.resolve_files = lambda files: ([], [])
 dsupa._fetch_project_settings = lambda p: {}
 dteam.is_team_project = lambda p: False
 states = []
-live_turns.post_state = lambda ids, state, project: states.append((list(ids), state, project))
+cancellable_flags = []   # 「대기 중」을 적을 때 「거둘 수 있다」를 같이 보냈는가
+asked_cancel = []        # 서버에 「유저가 지웠는가」를 물은 id 들
+deleted_by_user: set = set()
+
+
+def _post_state(ids, state, project, cancellable=False):
+    states.append((list(ids), state, project))
+    if state == "queued":
+        cancellable_flags.append(bool(cancellable))
+
+
+def _cancel_requests(ids):
+    asked_cancel.append(list(ids))
+    return [i for i in ids if i in deleted_by_user]
+
+
+live_turns.post_state = _post_state
+live_turns.cancel_requests = _cancel_requests
 worker.config["stream_input"] = True
 
 w = object.__new__(worker.Worker)   # 스레드를 만들지 않고 메서드만 쓴다
@@ -334,6 +488,7 @@ check("머리말 · 유저 글 · 같이 온 릴레이가 한 통으로 갔다",
 check("릴레이는 대기열에서 빠지고 하트비트는 남았다", [it.msg["id"] for it in w._dispatcher._pending] == [67])
 check("사람 글과 같이 탄 릴레이 모두 처리완료 · 디스크 큐", marked == [61, 66] and disk == [("in", 61), ("in", 66)])
 check("웹 표시는 사람 글만 「대기 중」", states == [([61], "queued", "P")])
+check("「대기 중」에는 「거둘 수 있다」가 같이 간다(삭제 버튼의 근거)", cancellable_flags == [True])
 check("같은 메시지가 다시 폴에 잡혀도 두 번 넣지 않는다", w._inject(dict(human)) is False)
 lt.stop_accepting()
 check("더 못 받는 턴이면 넣지 않고, 꺼냈던 릴레이는 대기열로 되돌린다",
@@ -384,6 +539,56 @@ w.process_message(pend[0])
 replies = [b for (m, path, b) in calls if path == "/api/bot/reply" and b.get("is_final") and b.get("text")]
 check("돌려보낸 메시지는 처리완료 표시가 있어도 자기 턴으로 돈다", replies and replies[0]["reply_to"] == [73])
 check("그 턴이 시작되면 웹의 「대기 중」을 내린다", states == [([73], "read", "P")])
+check("자기 턴으로 돌기 전에 「그 사이 유저가 지웠는가」를 묻는다", asked_cancel[-1:] == [[73]])
+
+# 유저가 「대기 중」일 때 지웠는데 CLI 에서 거두기 전에 턴이 끝난 글 — 자기 턴으로 돌리지 않고 서버에서 지운다 (2026-12-21)
+deleted_by_user.add(74)
+worker.processed_ids.add(74)
+calls.clear(); states.clear(); disk.clear()
+w.process_message({"id": 74, "project": "P", "text": "지운 글", "_live_requeue": True})
+check("지운 글은 돌지 않는다(답 없음) · 디스크 기록을 빼고 서버에 cancelled 로 알린다",
+      not [1 for (m, path, b) in calls if path == "/api/bot/reply"] and ("out", 74) in disk and states == [([74], "cancelled", "P")])
+deleted_by_user.clear()
+
+# 재시작으로 디스크 기록에서 되살아난 글(_live_injected) — 서버에는 「대기 중」으로 남아 있다: 표시를 내리고, 지웠으면 돌리지 않는다
+for i in (78, 79):
+    worker.processed_ids.discard(i)
+calls.clear(); states.clear(); disk.clear(); asked_cancel.clear()
+w.process_message({"id": 78, "project": "P", "text": "되살아난 글", "_live_injected": True})
+check("재시작으로 되살아난 글도 돌기 전에 삭제 여부를 묻고 「대기 중」을 내린다",
+      asked_cancel == [[78]] and states == [([78], "read", "P")]
+      and [b["reply_to"] for (m, path, b) in calls if path == "/api/bot/reply" and b.get("is_final") and b.get("text")] == [[78]])
+deleted_by_user.add(79)
+calls.clear(); states.clear(); disk.clear()
+w.process_message({"id": 79, "project": "P", "text": "되살아났지만 지운 글", "_live_injected": True})
+check("되살아난 글을 유저가 지웠으면 돌리지 않는다",
+      not [1 for (m, path, b) in calls if path == "/api/bot/reply"] and ("out", 79) in disk and states == [([79], "cancelled", "P")])
+deleted_by_user.clear()
+calls.clear(); states.clear(); asked_cancel.clear()
+worker.processed_ids.discard(80)
+w.process_message({"id": 80, "project": "P", "text": "보통 글"})
+check("보통 메시지는 묻지 않는다(조회가 늘지 않는다)", asked_cancel == [] and states == [])
+
+# 유저가 지워 CLI 대기열에서 거둔 통 — 사람 글은 답에 묶이지 않고, 같이 탔던 릴레이는 자기 턴으로 돌아간다
+cancelled_entry = {"uuid": "c", "text": "…", "read": False, "cancelled": True,
+                   "msgs": [{"id": 76, "project": "P", "text": "지운 글"}, {"id": 77, "project": "P", "text": "[relay from:a]\n같이 탄 것"}]}
+worker.run_claude = lambda prompt, project, segments_out=None, live_out=None, **kw: (
+    live_out.__setitem__(slice(None), [cancelled_entry]) if live_out is not None else None, ("답", None, [], False))[1]
+w._dispatcher._pending.clear()
+for i in (75, 76, 77):
+    worker.processed_ids.discard(i)
+worker.processed_ids.update([76, 77])
+calls.clear(); disk.clear(); states.clear()
+first_msg = {"id": 75, "project": "P", "text": "다른 지시"}
+w.process_message(first_msg)
+replies = [b for (m, path, b) in calls if path == "/api/bot/reply" and b.get("is_final") and b.get("text")]
+pend = [it.msg for it in w._dispatcher._pending]
+check("지운 글은 답의 reply_to 에 없다", replies and replies[0]["reply_to"] == [75])
+check("지운 글에 같이 탔던 릴레이만 대기열로 돌아간다(지운 글은 아니다)", [m["id"] for m in pend] == [77] and pend[0].get("_live_requeue") is True)
+check("같이 탔던 릴레이의 디스크 기록은 남는다(복구 근거)", ("out", 77) not in disk)
+check("턴이 쥔 id 목록에는 지운 글도 든다(재폴 거르개에서 풀린다)", first_msg.get("_live_ids") == [76, 77])
+w._dispatcher._pending.clear()
+worker.run_claude = fake_run_claude
 calls.clear()
 w.process_message({"id": 73, "project": "P", "text": "못 읽힌 글"})   # 표시가 없는 재폴 = 좀비
 check("표시 없는 재폴은 지금처럼 건너뛴다", not [1 for (m, path, b) in calls if path == "/api/bot/reply" and b.get("text")])

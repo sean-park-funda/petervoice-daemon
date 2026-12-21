@@ -209,7 +209,15 @@ class Worker(threading.Thread):
             # 재마킹하지 않으면 매 폴마다 계속 반환되어 핫루프가 지속된다 (2026-07-06 비용 폭증 원인).
             mark_message_processed(msg_id)
             return
-        if _requeued and not is_automatic(msg):
+        # 실행 중인 턴에 넣었던 글이 자기 턴으로 돈다 — 못 읽혀 되돌아왔거나(_live_requeue), 재시작으로 디스크 기록에서
+        # 되살아났다(_live_injected). 서버에는 「대기 중」으로 남아 있으니 표시를 내리고, 그 사이 유저가 지웠으면 돌리지 않는다.
+        if (_requeued or msg.get("_live_injected")) and not is_automatic(msg):
+            if live_turns.cancel_requests([msg_id]):
+                # 「대기 중」일 때 유저가 지웠는데 CLI 에서 거두기 전에 턴이 끝난 글 — 자기 턴으로 돌리지 않는다
+                dequeue_message(msg_id)
+                live_turns.post_state([msg_id], "cancelled", project)   # 서버가 그 메시지를 지운다
+                logger.info(f"[{self.bot_name}] msg #{msg_id} was deleted by the user while it waited — not run ({project})")
+                return
             live_turns.post_state([msg_id], "read", project)   # 웹의 「대기 중」 표시를 내린다
         processed_ids.update(turn_ids)
         if len(processed_ids) > 1000:
@@ -551,8 +559,11 @@ class Worker(threading.Thread):
                                                               live_base_auto=is_live_base(msg) and not is_timeout_followup)
 
         # 실행 중에 넣은 메시지 정리 — 읽힌 것은 이 턴이 소비했다(답의 reply_to 에 넣고 디스크 큐에서 뺀다).
-        _live_read = [e for e in _live_out if e.get("read")]
-        _live_unread = [e for e in _live_out if not e.get("read")]
+        # 유저가 지워 CLI 대기열에서 거둔 통(cancelled)은 어느 쪽도 아니다 — 사람 글은 러너가 이미 정리했고(디스크 · 서버),
+        # 같이 탔던 자동 메시지만 아래에서 대기열로 되돌린다.
+        _live_cancelled = [e for e in _live_out if e.get("cancelled")]
+        _live_read = [e for e in _live_out if e.get("read") and not e.get("cancelled")]
+        _live_unread = [e for e in _live_out if not e.get("read") and not e.get("cancelled")]
         _live_read_ids = [i for e in _live_read for i in live_turns.entry_ids(e)]
         msg["_live_ids"] = [i for e in _live_out for i in live_turns.entry_ids(e)]   # _process_message_safe 가 _spawned_ids 에서 뺀다
         for _e in _live_out:
@@ -587,6 +598,10 @@ class Worker(threading.Thread):
         for _e in _live_unread:
             for _m in _e.get("msgs") or []:
                 logger.info(f"[{self.bot_name}] mid-turn msg #{_m.get('id')} was not read before the turn ended ({project}) — requeued as its own turn")
+                self._dispatcher.enqueue({**_m, "_live_requeue": True}, front=True)
+        for _e in _live_cancelled:
+            for _m in (_e.get("msgs") or [])[1:]:   # 맨 앞은 유저가 지운 사람 글이다 — 그 글에 같이 탔던 릴레이 · 알림은 잃지 않는다
+                logger.info(f"[{self.bot_name}] auto msg #{_m.get('id')} rode on a deleted waiting message ({project}) — requeued as its own turn")
                 self._dispatcher.enqueue({**_m, "_live_requeue": True}, front=True)
         if _live_read_ids:
             _extra = [i for i in _live_read_ids if i not in turn_ids]
@@ -752,7 +767,10 @@ class Worker(threading.Thread):
                 rider_text = merge_messages(riders)["text"] if len(riders) > 1 else (riders[0].get("text") or "").strip()
             # 디스크 큐에 먼저 적는다(재시작 복구용 · 턴이 끝나면 뺀다) — 넣은 직후 죽어도 기록이 남고,
             # 턴 끝의 빼기가 먼저 돌아 이미 소비된 메시지가 디스크에 되살아나는 일도 없다
-            for one in [msg] + riders:
+            # 사람 글의 기록에는 「실행 중인 턴에 넣었던 글」 표시를 남긴다 — 재시작으로 이 기록에서 되살아난 글은 서버에
+            # 「대기 중」으로 남아 있으므로, 자기 턴을 시작할 때 표시를 내리고 그 사이 유저가 지웠는지 본다(process_message)
+            enqueue_message({**msg, "_live_injected": True})
+            for one in riders:
                 enqueue_message(one)
             uid = live.inject(live_turns.mid_turn_text(body, rider_text), [msg] + riders, ephemeral=ephemeral)
         finally:
@@ -768,7 +786,7 @@ class Worker(threading.Thread):
         def _mark():   # 서버 표시는 창구(전 담당 공용 1칸)를 막지 않게 따로 — 재폴은 _spawned_ids 가 걸러 준다
             for i in ids:
                 mark_message_processed(i)
-            live_turns.post_state([msg_id], "queued", project)
+            live_turns.post_state([msg_id], "queued", project, cancellable=live_turns.cancel_supported())
         threading.Thread(target=_mark, daemon=True, name="live-mark").start()
         logger.info(f"[{self.bot_name}] msg #{msg_id}: delivered into the running turn of {project}"
                     + (f" (+{len(riders)} waiting auto: {','.join('#' + str(r.get('id')) for r in riders)})" if riders else "")

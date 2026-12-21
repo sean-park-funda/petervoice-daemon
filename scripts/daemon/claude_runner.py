@@ -304,7 +304,7 @@ def run_claude(prompt: str, project: str, *args, live_out: list | None = None, l
         return _run_claude(prompt, project, *args, **kwargs)   # 재시도(재귀) — 정리는 맨 바깥 호출이 한다
     prev_ctx = ctx
     ctx = _live_tl.ctx = {"project": project, "stream": live_out is not None, "live": None, "read": [],
-                          "base_auto": bool(live_base_auto)}
+                          "cancelled": [], "base_auto": bool(live_base_auto)}
     try:
         return _run_claude(prompt, project, *args, **kwargs)
     finally:
@@ -314,6 +314,7 @@ def run_claude(prompt: str, project: str, *args, live_out: list | None = None, l
             unread = last.abort()
             live_turns.unregister(project, last)
             ctx["read"] += [e for e in last.injected() if e["read"]]
+            ctx["cancelled"] += last.cancelled()
             if unread and last.proc.poll() is None:
                 # 입력을 닫아도 CLI 가 줄 선 메시지를 이어 돌 수 있다 — 그 메시지는 평소 대기열로 돌려보내므로 두 번 돌지 않게 끝낸다
                 logger.warning(f"[live] {project}: process still alive with {len(unread)} unread mid-turn message(s) — terminating")
@@ -322,7 +323,8 @@ def run_claude(prompt: str, project: str, *args, live_out: list | None = None, l
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
             if live_out is not None:
-                live_out[:] = ctx["read"] + unread
+                # 유저가 지워 거둔 통(cancelled)도 돌려준다 — 같이 탔던 자동 메시지를 호출자가 대기열로 되돌린다
+                live_out[:] = ctx["read"] + unread + ctx["cancelled"]
 
 
 def _run_claude(
@@ -575,6 +577,7 @@ def _run_claude(
             if _prev_live is not None:
                 _carry = _prev_live.abort()
                 _live_ctx["read"] += [e for e in _prev_live.injected() if e["read"]]
+                _live_ctx["cancelled"] += _prev_live.cancelled()
                 live_turns.unregister(project, _prev_live)
             _live = live_turns.LiveTurn(project, proc, logger)
             _live.base_auto = bool(_live_ctx.get("base_auto"))
@@ -626,10 +629,14 @@ def _run_claude(
                 uid = resolve_user_id()
                 if not uid:
                     continue
+                # 실행 중에 넣었고 아직 안 읽힌 사람 메시지가 있으면 「유저가 그 글을 지웠는가」를 같은 조회에 얹어 묻는다
+                _watch = _live.waiting_human_ids() if (_live is not None and live_turns.cancel_supported()) else []
                 try:
-                    sr = get_stop_request(uid)
+                    sr = get_stop_request(uid, midturn_ids=_watch)
                 except Exception:
                     continue
+                if _watch and sr.get("cancel_ids"):
+                    live_turns.withdraw(_live, sr["cancel_ids"], project, logger)
                 if sr.get("requested") and (not sr.get("project") or sr.get("project") == project):
                     stop_event.set()
         threading.Thread(target=_stop_poller, daemon=True).start()
@@ -816,6 +823,14 @@ def _run_claude(
                         # 사람 글 — 새 턴이었다면 받았을 시간을 준다(자동 메시지는 그대로). 앞에서 도구를 썼으면
                         # last_tool_time 이 남아 도구 있는 쪽 제한(더 긴 쪽)을 받는다 — 잘리는 쪽이 아니라 그대로 둔다
                         _timeout_base = time.time()
+                continue
+
+            if _live is not None and etype == "control_response":
+                # 제어 요청의 답. 우리가 답을 읽는 것은 「대기 중 메시지 거두기」(pv-cancel-N)뿐이다 — 중단의 답은 result 로 판정한다
+                if live_turns.on_control_response(_live, event, project, logger) and _await_queued_since and not _live.unread():
+                    # 턴은 이미 끝났고 유저가 지운 그 글만 기다리던 중이었다 — 더 읽을 것이 없으니 입력을 닫는다
+                    _await_queued_since = 0.0
+                    _live.try_finish()
                 continue
 
             if etype == "system" and "session_id" in event:

@@ -12,6 +12,7 @@ LiveTurn = 한 프로세스의 입력 창구.
     mark_read(uuid)     CLI 가 읽었다고 돌려준 uuid
     try_finish()        result 이벤트 때: 안 읽힌 메시지가 없으면 입력을 닫는다(→ CLI 가 스스로 끝난다)
     abort()             프로세스가 끝났거나 버릴 때: 입력을 닫고 안 읽힌 메시지를 돌려준다(→ 평소 대기열로)
+    cancel(msg_ids)     유저가 지운 「대기 중」 메시지를 CLI 대기열에서 거둔다(2026-12-21) — 답은 cancel_result()
 
 자동 메시지(릴레이 · 알림)만 넣는 경우(2026-12-01 · config stream_input_auto)는 auto_room() 이 0 보다 클 때만 —
 자동 메시지로 시작했고 사람 글이 끼어들지 않은 턴, 상한(통 수 · 시간 창) 안. 사람이 답을 기다리는 턴에 릴레이 일을 얹으면
@@ -84,6 +85,14 @@ AUTO_MID_TURN_HEADER = (
     "이 턴에서 이어서 처리해라 — 순서는 네가 정한다. 되돌릴 수 없는 행동(배포 · 발송 · 삭제 · 결제) 직전인데 이 메시지가 "
     "그 행동과 엇갈리면 멈추고 다시 확인해라. 릴레이에는 답장하지 않는다. 답에는 이 메시지를 어떻게 처리했는지 한 줄로 밝혀라.]"
 )
+# 「대기 중」 메시지 지우기(2026-12-21) — 제어 요청 cancel_async_message {message_uuid}. CLI 2.1.353 실험:
+#   아직 안 읽힌 것 → {"cancelled": true}(그 글은 돌지 않는다) · 이미 읽힌 것 · 모르는 uuid → {"cancelled": false}
+#   모르는 제어 요청(옛 CLI) → subtype "error" · error_code "unsupported_request"
+#   턴이 막 끝난 순간에 넣고 곧바로 거두면 false 인데도 그 글이 안 도는 수가 있다(3회 중 2회) — 그래서 false 를
+#   「읽힌다」로 단정하지 않는다: 통은 장부에 남고, 읽히면 읽음으로 · 끝내 안 읽히면 평소처럼 대기열로 돌아가 그때 다시 가린다.
+CANCEL_RETRY_SEC = 3.0          # 못 거둔 통에 다시 요청하는 간격
+CANCEL_MAX_TRIES = 3            # 한 통에 보내는 요청 상한(답이 계속 false 면 읽히는 중이거나 CLI 가 모르는 것이다)
+
 AUTO_MAX_DEFAULT = 6            # 한 턴에 넣는 자동 메시지 상한 — 릴레이가 몰리는 담당의 턴이 끝없이 늘어나지 않게
 AUTO_WINDOW_MIN_DEFAULT = 45    # 턴이 이만큼 돌았으면 더 넣지 않는다(시간 제한에 걸리지 않게) — 그 뒤 것은 평소처럼 다음 턴
 
@@ -119,6 +128,9 @@ class LiveTurn:
         self._order: list[str] = []
         self.first_uuid: str | None = None
         self._interrupts = 0
+        self._cancels = 0
+        self._cancel_rids: dict[str, str] = {}   # 보낸 거두기 요청 id → 통 uuid
+        self._cancelled: list[dict] = []         # 유저가 지워 CLI 대기열에서 거둔 통(같이 탔던 자동 메시지를 호출자가 되돌린다)
         self._writer = threading.Thread(target=self._write_loop, daemon=True, name=f"live-in:{project}")
         self._writer.start()
 
@@ -186,12 +198,68 @@ class LiveTurn:
             self._send({"type": "control_request", "request_id": rid, "request": {"subtype": "interrupt"}})
             return rid
 
+    # ── 유저가 지운 「대기 중」 메시지 거두기 ──
+    def waiting_human_ids(self) -> list:
+        """아직 안 읽힌 통에 실린 사람 메시지의 서버 id — 러너가 이 id 들에 삭제 요청이 걸렸는지 서버에 묻는다."""
+        with self._lock:
+            if self._closed:
+                return []
+            return [i for u in self._order if not self._entries[u]["read"] for i in human_ids(self._entries[u])]
+
+    def cancel(self, msg_ids) -> list:
+        """그 서버 메시지를 실은 「안 읽힌 통」마다 CLI 에 거두기를 요청한다. 보낸 요청 id 들(없으면 빈 목록).
+        한 통에 답을 기다리는 요청은 하나뿐이고, 못 거둔 통은 CANCEL_RETRY_SEC 뒤에 CANCEL_MAX_TRIES 번까지 다시 보낸다."""
+        want = {i for i in (msg_ids or []) if i is not None}
+        sent: list = []
+        if not want:
+            return sent
+        with self._lock:
+            if self._closed:
+                return sent
+            now = time.time()
+            for uid in self._order:
+                e = self._entries[uid]
+                if e["read"] or e.get("cancel_rid") or not (want & set(human_ids(e))):
+                    continue
+                if e.get("cancel_tries", 0) >= CANCEL_MAX_TRIES or now - e.get("cancel_at", 0.0) < CANCEL_RETRY_SEC:
+                    continue
+                self._cancels += 1
+                rid = f"pv-cancel-{self._cancels}"
+                e["cancel_rid"], e["cancel_at"], e["cancel_tries"] = rid, now, e.get("cancel_tries", 0) + 1
+                self._cancel_rids[rid] = uid
+                self._send({"type": "control_request", "request_id": rid,
+                            "request": {"subtype": "cancel_async_message", "message_uuid": uid}})
+                sent.append(rid)
+        return sent
+
+    def cancel_result(self, rid: str, cancelled: bool) -> dict | None:
+        """거두기 요청의 답. 거뒀으면 그 통을 장부에서 빼 돌려준다 — 그 글은 CLI 에서 돌지 않는다(호출자가 디스크 기록과
+        서버의 메시지를 정리한다). 못 거뒀으면 None: 통은 그대로 남아 읽히면 읽음으로, 끝내 안 읽히면 대기열로 돌아간다."""
+        with self._lock:
+            uid = self._cancel_rids.pop(rid, None)
+            e = self._entries.get(uid) if uid else None
+            if e is None:
+                return None
+            e.pop("cancel_rid", None)
+            if not cancelled or e["read"] or uid not in self._order:
+                return None
+            e["cancelled"] = True
+            self._order.remove(uid)
+            self._cancelled.append(e)
+            # 지운 글이 이 턴에 끼어든 유일한 사람 글이었으면 답을 기다리는 사람이 없다
+            self.human_injected = any(not self._entries[u].get("auto_only") for u in self._order)
+            return e
+
+    def cancelled(self) -> list:
+        with self._lock:
+            return list(self._cancelled)
+
     # ── 읽음 · 끝내기 ──
     def mark_read(self, uid: str) -> dict | None:
         """CLI 가 돌려준 uuid — 우리가 넣은 것이고 처음 읽힌 것이면 그 항목을 돌려준다."""
         with self._lock:
             e = self._entries.get(uid)
-            if not e or e["read"]:
+            if not e or e["read"] or e.get("cancelled"):   # 유저가 지워 거둔 통은 장부 밖이다
                 return None
             e["read"] = True
             e["read_at"] = time.time()
@@ -286,6 +354,107 @@ def entry_ids(entry: dict) -> list:
             if i is not None and i not in out:
                 out.append(i)
     return out
+
+
+def human_ids(entry: dict) -> list:
+    """넣은 한 통에 실린 사람 메시지의 서버 id — 사람 글로 넣은 통의 맨 앞 메시지 하나다(뒤는 같이 탄 자동 메시지 ·
+    사람 글은 묶지 않으므로 통 하나에 사람 글은 하나뿐이다). 자동 메시지만 넣은 통(auto_only)에는 없다.
+    웹의 「대기 중」 표시 · 삭제는 이 id 에만 걸린다 — 통을 거두는 단위와 서버에서 지우는 단위가 같아야 한다."""
+    msgs = entry.get("msgs") or []
+    if entry.get("auto_only") or not msgs or msgs[0].get("id") is None:
+        return []
+    return [msgs[0]["id"]]
+
+
+# ── 「대기 중」 메시지 지우기 (2026-12-21 Sean 「대기중인 메시지는 삭제할 수 있게 하자」) ──
+# 웹은 데몬이 「거둘 수 있다」고 표시한 메시지에만 삭제 버튼을 그린다(POST /api/bot/read 의 cancellable).
+# 옛 CLI 가 거두기 요청을 모른다고 답하면 그 뒤로는 표시하지 않는다(프로세스가 사는 동안 — 재시작하면 다시 본다).
+_cancel_off = {"off": False}
+
+
+def cancel_supported() -> bool:
+    return not _cancel_off["off"]
+
+
+def mark_cancel_unsupported(log=_logger):
+    """옛 CLI 가 거두기 요청을 모른다고 답했다. 그 뒤로는 「거둘 수 있다」를 적지 않고, 이미 적어 둔 대기 글(모든 담당의
+    도는 턴)에서는 삭제 요청 · 버튼의 근거를 내린다(kept) — 버튼이 남아 눌러도 아무도 처리하지 않는 일이 없게."""
+    if _cancel_off["off"]:
+        return
+    _cancel_off["off"] = True
+    if log:
+        log.warning("[live] this Claude CLI does not know cancel_async_message — waiting messages can no longer "
+                    "be withdrawn (the delete button is hidden)")
+    with _live_lock:
+        turns = list(_live.values())
+    for t in turns:
+        try:
+            post_state(t.waiting_human_ids(), "kept", t.project)
+        except Exception:  # noqa: BLE001 — 표시만의 문제다
+            pass
+
+
+def withdraw(live: "LiveTurn", msg_ids: list, project: str, log=_logger) -> list:
+    """유저가 지운 「대기 중」 메시지를 CLI 에 거둬 달라고 한다(러너의 멈춤 폴러가 부른다). 보낸 요청 id 들.
+    실패해도 예외를 올리지 않는다 — 멈춤 감시가 같이 죽으면 안 된다."""
+    try:
+        sent = live.cancel(msg_ids)
+    except Exception as e:  # noqa: BLE001
+        if log:
+            log.warning(f"[live] {project}: cancel request failed: {e}")
+        return []
+    if sent and log:
+        log.info(f"[live] {project}: user deleted waiting message(s) {','.join('#' + str(i) for i in msg_ids)} "
+                 f"— asking the CLI to withdraw")
+    return sent
+
+
+def on_control_response(live: "LiveTurn", event: dict, project: str, log=_logger) -> dict | None:
+    """CLI 의 control_response 한 줄. 우리가 답을 읽는 것은 「대기 중 메시지 거두기」(pv-cancel-N)뿐이다.
+    거뒀으면 그 통을 돌려준다 — 디스크 기록을 빼고(턴이 재시작으로 끊겨도 지운 글이 되살아나 돌지 않게, 서버 보고보다 먼저)
+    서버에 cancelled 를 알려 그 메시지를 지우게 한다. 그 밖에는 None."""
+    cr = event.get("response") or {}
+    rid = str(cr.get("request_id") or "")
+    if not rid.startswith("pv-cancel-"):
+        return None
+    if cr.get("subtype") == "error" and cr.get("error_code") == "unsupported_request":
+        mark_cancel_unsupported(log)   # 이 CLI 로는 못 지운다 — 화면의 삭제 버튼 · 「삭제 중」을 내린다(메시지는 평소대로 읽힌다)
+    ok = cr.get("subtype") == "success" and (cr.get("response") or {}).get("cancelled") is True
+    gone = live.cancel_result(rid, ok)
+    if gone is None:
+        if log and not ok:
+            log.info(f"[live] {project}: the CLI did not withdraw a waiting message ({rid}) — "
+                     f"it is being read, or goes back to the queue when the turn ends")
+        return None
+    ids = human_ids(gone)
+    from daemon.queue import dequeue_message
+    for i in ids:
+        try:
+            dequeue_message(i)
+        except Exception as e:  # noqa: BLE001 — 기록이 남으면 재시작 뒤 그 글의 턴이 시작될 때 삭제 요청을 다시 본다
+            if log:
+                log.warning(f"[live] {project}: could not clear the disk record of withdrawn msg #{i}: {e}")
+    post_state(ids, "cancelled", project)
+    if log:
+        log.info(f"[live] {project}: waiting message {','.join('#' + str(i) for i in ids)} withdrawn "
+                 f"before it was read (deleted by the user)")
+    return gone
+
+
+def cancel_requests(ids: list) -> list:
+    """그 메시지들 가운데 유저가 삭제를 누른 것의 id (GET /api/bot/status?midturn=…). 조회 실패 · 옛 웹이면 빈 목록."""
+    ids = [i for i in ids if isinstance(i, int)]
+    if not ids:
+        return []
+    try:
+        from daemon.api import api_request
+        from daemon.globals import config
+        r = api_request(config.get("api_key", ""), "GET",
+                        "/api/bot/status?midturn=" + ",".join(str(i) for i in ids[:50]), timeout=5)
+    except Exception:  # noqa: BLE001 — 못 물었으면 지우지 않은 것으로 본다(메시지는 평소대로 돈다)
+        return []
+    got = (r or {}).get("cancel_ids") if isinstance(r, dict) else None
+    return [i for i in got if i in ids] if isinstance(got, list) else []
 
 
 # ── 기본 켜짐 + CLI 판 확인 (2026-12-06 Sean 「설치형에다가 다 기본으로 넣어 줘 · 켜는 것도 기본으로」) ──
@@ -433,18 +602,21 @@ _state_lock = threading.Lock()
 
 def _state_loop():
     while True:
-        ids, state, project = _state_q.get()
+        ids, state, project, cancellable = _state_q.get()
         try:
             from daemon.api import api_request
             from daemon.globals import config
-            api_request(config.get("api_key", ""), "POST", "/api/bot/read",
-                        {"ids": ids, "state": state, "project": project}, timeout=10)
+            body = {"ids": ids, "state": state, "project": project}
+            if cancellable:
+                body["cancellable"] = True
+            api_request(config.get("api_key", ""), "POST", "/api/bot/read", body, timeout=10)
         except Exception:  # noqa: BLE001
             pass
 
 
-def post_state(ids: list, state: str, project: str):
-    """웹의 「대기 중 → 읽음」 표시(POST /api/bot/read). 실패해도 턴에 영향이 없게 전용 스레드가 **한 번에 하나씩** 보낸다
+def post_state(ids: list, state: str, project: str, cancellable: bool = False):
+    """웹의 「대기 중 → 읽음」 표시(POST /api/bot/read). state: queued · read · cancelled(유저가 지운 것을 거뒀다 → 서버가 그
+    메시지를 지운다) · kept(지울 수 없다 → 삭제 요청만 내린다). cancellable = 이 「대기 중」 메시지는 거둘 수 있다(삭제 버튼). 실패해도 턴에 영향이 없게 전용 스레드가 **한 번에 하나씩** 보낸다
     — 서버의 metadata 병합이 읽고-쓰기라, 「대기 중」과 「읽음」이 동시에 가면 늦게 쓴 쪽이 이긴다(리뷰 11/30).
     순서가 뒤바뀌어 가는 것은 괜찮다(서버가 읽음 → 대기 중 되돌림을 받지 않는다).
     옛 웹(자체호스팅 등)에는 이 API 가 없어 조용히 실패한다 — 표시만 안 뜬다."""
@@ -456,4 +628,4 @@ def post_state(ids: list, state: str, project: str):
         if _state_thread is None or not _state_thread.is_alive():
             _state_thread = threading.Thread(target=_state_loop, daemon=True, name="live-read")
             _state_thread.start()
-    _state_q.put((ids, state, project))
+    _state_q.put((ids, state, project, bool(cancellable)))
