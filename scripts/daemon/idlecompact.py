@@ -23,9 +23,13 @@
 
 config.json `session_idle_compact` — 파일 mtime 을 보고 다시 읽는다(재시작 없이 다음 주기부터 적용):
   {"enabled": false, "projects": ["evolution", "coo"], "include_branches": false,
-   "idle_min": 50, "max_idle_min": 58, "min_context_tokens": 150000, "tick_sec": 120, "max_per_tick": 3, "retro": true}
+   "idle_min": 50, "max_idle_min": 58, "min_context_tokens": 150000, "tick_sec": 120, "max_per_tick": 3, "retro": true,
+   "retro_branches": false}
   projects: 담당 키(루트 프로젝트 id 또는 "branch:N") · "*" 는 전부. include_branches 가 참이면 projects 에 든 루트의 브랜치도 포함.
   retro: 요약 앞에 회고(docs/playbook.md)를 붙일지 — 기본은 다른 리셋과 같게 켬(전역 session_retro 가 꺼져 있으면 여기서도 안 돈다).
+  retro_branches: 브랜치의 쉼 요약에도 회고를 붙일지 — 기본 끔(2026-12-23 evolution 이관). 자기 폴더가 없는 브랜치의 회고는 부모 루트의
+    docs/playbook.md 에 쌓이고 요약 1번 ≈ 회고 절 1개라, 하트비트 브랜치를 켜면 루트 담당의 기록을 밀어낸다. retro 가 꺼져 있으면 이 칸도 안 돈다.
+    (2시간 스윕 · /reset 의 브랜치 회고는 그대로다 — 이 칸은 쉼 요약만 본다.)
 기록: 데몬 로그 `[idle-compact]` 줄 + ~/.claude-daemon/idle-compact.jsonl (한 건 한 줄 — 쉼 · 문맥 · 걸린 시간 · 캐시 읽기/쓰기).
 되돌리기: enabled=false.
 """
@@ -47,7 +51,7 @@ from daemon.queue import load_queue
 from daemon.sessions import save_session_context, reset_session, main_session_project
 
 DEFAULTS = {"enabled": False, "projects": [], "include_branches": False, "idle_min": 50, "max_idle_min": 58,
-            "min_context_tokens": 150000, "tick_sec": 120, "max_per_tick": 3, "retro": True}
+            "min_context_tokens": 150000, "tick_sec": 120, "max_per_tick": 3, "retro": True, "retro_branches": False}
 LOG_PATH = Path(DAEMON_DIR) / "idle-compact.jsonl"
 
 _cfg_state: dict = {"mtime": None, "raw": None, "loaded": False}
@@ -75,6 +79,7 @@ def normalize(raw) -> dict:
     st["projects"] = [str(p).strip() for p in pr if str(p).strip()] if isinstance(pr, list) else []
     st["include_branches"] = raw.get("include_branches") is True
     st["retro"] = raw.get("retro") is not False
+    st["retro_branches"] = raw.get("retro_branches") is True
     st["idle_min"] = _num(raw.get("idle_min", 50), 50, 5, 57)
     # 위 끝은 59분까지만 — 요약 호출이 60분(캐시 수명) 전에 시작돼야 한다
     st["max_idle_min"] = _num(raw.get("max_idle_min", 58), 58, st["idle_min"] + 1, 59)
@@ -144,6 +149,13 @@ def allowed(project: str, st: dict) -> bool:
         root = branch_root(project)
         return bool(root) and root in pr
     return False
+
+
+def retro_for(project: str, st: dict) -> bool:
+    """이 담당의 쉼 요약에 회고를 붙일지. 브랜치는 retro_branches 를 켠 경우에만 — 기본은 요약만 한다(위 설정 설명)."""
+    if project.startswith("branch:"):
+        return bool(st.get("retro") and st.get("retro_branches"))
+    return bool(st.get("retro"))
 
 
 def pick(items: list, now: float, st: dict) -> list:
@@ -231,7 +243,7 @@ def compact_one(c: dict, st: dict) -> str:
             g.turns_inflight += 1
         try:
             # 위에서 자리를 판정한 그 계정 라벨로 돌린다 — 안쪽에서 다시 해석하다 어긋나면 다른 계정으로 식은 요약을 하게 된다
-            saved = save_session_context(project, retro=st["retro"], out=out, account_name=account)
+            saved = save_session_context(project, retro=retro_for(project, st), out=out, account_name=account)
         except Exception as e:  # noqa: BLE001
             saved = False
             logger.error(f"[idle-compact] save_session_context failed for {project}: {e!r}")

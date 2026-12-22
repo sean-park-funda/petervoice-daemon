@@ -136,6 +136,13 @@ check("idle: max is kept above min", n({"idle_min": 55, "max_idle_min": 40})["ma
 check("idle: bad numbers fall back", n({"idle_min": "x", "min_context_tokens": None, "tick_sec": 1})["idle_min"] == 50 and n({"min_context_tokens": None})["min_context_tokens"] == 150000 and n({"tick_sec": 1})["tick_sec"] == 30)
 check("idle: projects list cleaned", n({"projects": ["coo", " ", 7]})["projects"] == ["coo", "7"] and n({"projects": "coo"})["projects"] == [])
 
+check("idle: branch retro is off unless literally true", n({})["retro_branches"] is False and n({"retro_branches": "yes"})["retro_branches"] is False
+      and n({"retro_branches": True})["retro_branches"] is True)
+check("idle: retro_for — roots follow retro, branches need retro_branches too",
+      [ic.retro_for(p, n(c)) for p, c in (("coo", {}), ("coo", {"retro": False}), ("branch:7", {}), ("branch:7", {"retro_branches": True}),
+                                          ("branch:7", {"retro": False, "retro_branches": True}), ("coo", {"retro_branches": True}))]
+      == [True, False, False, True, False, True])
+
 check("idle: root key", ic.project_of("coo:default") == "coo")
 check("idle: branch key", ic.project_of("branch:1253:default") == "branch:1253")
 check("idle: team / kanban / demo / manager keys are not touched",
@@ -211,6 +218,17 @@ try:
           and _calls["reset"][0][:2] == ("coo", "coo:default") and "coo:default" not in _g.sessions and "evolution:default" in _g.sessions, (r, _calls))
     check("idle tick: one line is recorded", ic.LOG_PATH.exists() and json.loads(ic.LOG_PATH.read_text(encoding="utf-8").splitlines()[-1])["result"] == "reset")
     check("idle tick: the summary runs under the account the seat was judged with", _calls.get("account") == "acct-x")
+
+    r = _run({"branch:7:default": _sess(52, "s7")})
+    check("idle tick: a listed branch is summarized without the retro (it would land in the parent root's playbook)",
+          r["reset"] == 1 and _calls["save"] == [("branch:7", False)] and _calls["reset"][0][:2] == ("branch:7", "branch:7:default"), (r, _calls))
+    _settings["st"] = {**ST, "retro_branches": True}
+    r = _run({"branch:7:default": _sess(52, "s7")})
+    check("idle tick: retro_branches turns the branch retro back on", _calls["save"] == [("branch:7", True)], _calls)
+    _settings["st"] = {**ST, "retro": False, "retro_branches": True}
+    r = _run({"branch:7:default": _sess(52, "s7"), "coo:default": _sess(53)})
+    check("idle tick: retro off wins over retro_branches", sorted(_calls["save"]) == [("branch:7", False), ("coo", False)], _calls)
+    _settings["st"] = ST
 
     r = _run({"coo:default": _sess(52)}, cooldown="한도 안내")
     check("idle tick: account in limit cooldown → skip without a call", r["skipped"] == {"cooldown": 1} and not _calls["save"], r)
