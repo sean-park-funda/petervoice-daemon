@@ -528,5 +528,20 @@ check("워커 — 종료로 끊긴 턴은 비운 세션을 되돌린다(abort)",
 check("워커 — 시간 초과 · 오류로 끝난 턴은 적지 않는다", "ok=not engine_handoff.turn_failed(response, timed_out)" in wk)
 check("워커 — 인계 준비가 실패해도 턴은 돈다", "except Exception as e:  # noqa: BLE001 — 인계 준비가 실패해도 턴은 돈다" in wk)
 
+# ── 코덱스 세션 기록이 사라졌을 때(0.180 문구)도 세션을 비우고 새로 돈다 (2026-12-25)
+_src = runner[runner.index("def _codex_session_lost("):runner.index("def run_codex(")]
+_ns = {}
+exec(_src, _ns)
+_lost = _ns["_codex_session_lost"]
+check("코덱스 — 세션 기록 없음(no rollout found)은 세션 오류다",
+      _lost("Reading additional input from stdin. Close stdin to start the turn.\n"
+            "Error: thread/resume: thread/resume failed: no rollout found for thread id 01a2a95d-d630-7422-8b30-1de8b6e0e2ae (code -32600)"))
+check("코덱스 — 세션 생성 실패(Failed to create session)는 세션 오류다(전과 같다)",
+      _lost("ERROR codex_core::session: Failed to create session: required MCP servers failed to initialize"))
+check("코덱스 — 옛 문구(not found)도 세션 오류다(전과 같다)", _lost("Error: conversation not found"))
+check("코덱스 — 다른 오류는 세션 오류가 아니다", not _lost("Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: stream disconnected before completion"))
+check("코덱스 — 빈 오류는 세션 오류가 아니다", not _lost("") and not _lost(None))
+check("코덱스 — 세션 오류 판정은 함수 하나로 한다", "if _codex_session_lost(stderr_output):" in cx)
+
 print(f"\nFAILS: {fails}")
 sys.exit(1 if fails else 0)

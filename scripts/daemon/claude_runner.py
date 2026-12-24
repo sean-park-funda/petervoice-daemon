@@ -1622,6 +1622,15 @@ def _codex_ctx_payload(instructions: str, prompt: str, mode: str) -> str:
     return f"{head}\n{_CODEX_CTX_OPEN}\n{instructions}\n{_CODEX_CTX_CLOSE}\n\n{prompt}"
 
 
+def _codex_session_lost(stderr: str) -> bool:
+    """코덱스가 이어받을 세션을 못 찾았거나 세션을 못 열었는가 — 그러면 세션을 비우고 새 세션으로 다시 돈다.
+
+    0.180 은 세션 기록 파일이 없으면 `thread/resume failed: no rollout found for thread id …` 라고 한다. 이 문구에는
+    「session」도 「not found」도 없어서 2026-12-25 까지는 오류를 그대로 돌려줬고, 그 담당은 /reset 전까지 매 턴 실패했다."""
+    low = (stderr or "").lower()
+    return "session" in low or "not found" in low or "no rollout found" in low or "thread/resume" in low
+
+
 def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, str | None, list[str], bool]:
     """Run Codex CLI and return (response_text, session_id, tool_lines)."""
     api_key = config["api_key"]
@@ -1985,7 +1994,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         if proc.returncode != 0 and not response_text:
             logger.error(f"[{bot_name}] Codex exited {proc.returncode}: {stderr_output[:500]}")
             # On session error, reset and retry
-            if "session" in stderr_output.lower() or "not found" in stderr_output.lower():
+            if _codex_session_lost(stderr_output):
                 logger.warning(f"[{bot_name}] Invalid codex session for {project}, resetting (retry {_retry_count + 1})")
                 # 이어받지 못하는 세션 — claude 의 세션 못 찾음 길처럼 최근 대화 발췌를 인계 메모로 남기고 넘어간다(2026-12-15)
                 try:
