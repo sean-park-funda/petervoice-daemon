@@ -51,6 +51,8 @@ from daemon.sessions import (
 )
 from daemon.tasks import get_current_task, get_task_description
 from daemon.advisor import get_advisor, clear_advisor, stderr_blames_advisor
+import model_families  # scripts/ 바로 아래 — 종류 이름 → 실제 버전 (2026-12-25)
+from daemon.models import resolve_claude, resolve_codex
 from daemon import codex_seats
 from daemon import live_turns
 from daemon.dispatch import is_automatic
@@ -98,18 +100,20 @@ def _text_signals_auth_expired(text: str) -> bool:
 # "Switch to another model" 은 에러 메시지 자체가 말하는 처방이다. 모델별 주간 쿼터는 서로
 # 독립이라 한 단계만 내려가도 대개 살아난다. sonnet 은 더 내리지 않는다 — 거기서 막혔다면
 # 계정 전체가 소진된 것에 가깝고, haiku 로 내려서 나오는 결과는 자율 루프에 오히려 해롭다.
+# 내려갈 곳은 종류로 적는다 — 버전은 웹의 표가 정한다(예전엔 Opus 5 · Sonnet 5 가 박혀 있어 한도 때 옛 버전으로 내려갔다).
 _MODEL_FALLBACK = (
-    ("fable", "claude-opus-5"),
-    ("opus", "claude-sonnet-5"),
+    ("fable", "opus"),
+    ("opus", "sonnet"),
 )
 
 
 def _fallback_model(current: str) -> str | None:
-    explicit = config.get("limit_fallback_model")
+    explicit = resolve_claude(config.get("limit_fallback_model"), default=False)
     if explicit and explicit != current:
         return explicit
     low = (current or "").lower()
-    for needle, target in _MODEL_FALLBACK:
+    for needle, family in _MODEL_FALLBACK:
+        target = resolve_claude(family)
         if needle in low and target != current:
             return target
     return None
@@ -396,12 +400,13 @@ def _run_claude(
         cmd.append("--chrome")
 
     branch_model = branch_data.get("model") if is_branch and branch_data else None
-    # 기본 모델은 Opus 5.5 (2026-09-26 Sean 결정, 전엔 Opus 5). 브랜치/프로젝트/config에 지정이 없으면 opus-5-5로 폴백.
-    # 웹 lib/modelCatalog.ts 의 DEFAULT_CLAUDE_MODEL 과 같은 값으로 유지할 것 (라벨 표시가 이 값을 따른다).
-    model = model_override or branch_model or proj_settings.get("model") or config.get("claude_model") or "claude-opus-5-5"
-    # 엔진=claude인데 Codex(gpt-*) 모델 코드가 남아있으면 무시하고 Claude 기본값 사용.
-    if model.startswith("gpt-"):
-        model = config.get("claude_model") or "claude-sonnet-5"
+    # 모델: 브랜치 > 프로젝트 > 기기 config > 기본 종류(opus). model 칸에는 종류 이름(opus · fable · sonnet · haiku)이 들어 있고
+    # 실제 버전은 웹의 표가 정한다 — 「종류만 고르고 그 안에서는 항상 최신」(2026-12-25 Sean · scripts/model_families.py).
+    # 정식 ID 가 들어 있으면 그대로 넘긴다. 엔진=claude 인데 Codex 값(gpt-* · astra 등)이 남아 있으면 무시한다.
+    _model_raw = model_override or branch_model or proj_settings.get("model")
+    if model_families.is_codex_code(_model_raw):
+        _model_raw = None
+    model = resolve_claude(_model_raw or config.get("claude_model"))
     if model:
         cmd.extend(["--model", model])
     # effort: 브랜치 > 프로젝트 > 전역 config 순 (모델과 동일 우선순위)
@@ -982,6 +987,26 @@ def _run_claude(
                     _err_lc = error_text.lower()
                     # 어떤 분기로 가든 원문을 남긴다. 분기 라벨만 남으면 오분류를 못 잡는다.
                     logger.warning(f"[{bot_name}] CLI error for {project}: {error_text[:300]}")
+                    # 이 맥의 CLI/계정이 그 모델을 못 쓴다(표의 새 버전을 옛 CLI 가 못 받거나, 박아 둔 옛 버전이 은퇴한 경우).
+                    # 그 ID 를 한동안 접어 두고 종류 이름(CLI 별칭)으로 한 번 더 띄운다 — 그 CLI 가 아는 최신으로 돈다.
+                    # 다시 띄운 턴의 model 은 종류 이름이라 이 가지로 또 들어오지 않는다.
+                    _fam = model_families.family_of(model)
+                    if (_fam in model_families.CLAUDE_FAMILIES and _fam != model
+                            and model_families.is_model_unavailable_error(error_text)):
+                        model_families.mark_unavailable(model)
+                        logger.warning(f"[{bot_name}] [models] {model} unavailable on this machine for {project} → retrying with alias {_fam}")
+                        if stream_to_chat:
+                            api_request(api_key, "POST", "/api/bot/reply", {
+                                "text": f"(이 기기의 Claude 가 {model} 을 받지 못해 {_fam} 으로 다시 시도합니다)",
+                                "project": project, "is_final": False,
+                            })
+                        _reap()
+                        _release_semaphore()
+                        # 맥락을 붙이기 전의 원문으로 다시 띄운다 — 새 세션 첫 턴이면 맥락이 두 번 붙지 않게
+                        return run_claude(_orig_prompt, project, _retry_count, 0,
+                            session_key_override=session_key_override, prompt_override=prompt_override,
+                            stream_to_chat=stream_to_chat, segments_out=segments_out,
+                            model_override=model_override, _limit_retry=_limit_retry)
                     # 529 판정은 '상태코드 모양'일 때만. 예전엔 `"529" in error_text` 라서
                     # 숫자에 529가 우연히 섞이기만 해도 과부하로 오판했다.
                     # (예: "prompt is too long: 195529 tokens" → 컨텍스트 초과인데 과부하로 처리되어
@@ -1709,15 +1734,17 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
     # Build command
     # Codex 모델 해석: model 컬럼 우선(통합 UI가 여기에 gpt-* 저장), codex_model은 하위호환 fallback.
     branch_model = branch_data.get("model") if is_branch and branch_data else None
-    model = (
-        branch_model
-        or proj_settings.get("model")
-        or proj_settings.get("codex_model")
-        or config.get("codex_default_model")
+    # model 칸의 종류 이름(astra · sol · terra · luna)은 웹의 표 + 이 좌석 계정의 서버 목록으로 실제 버전이 된다
+    # (요금제마다 열리는 모델이 달라 계정 목록을 같이 본다 — scripts/model_families.py). 빈칸이면 그 계정의 1순위.
+    # 정식 ID · 다른 공급자의 이름(`muse` 등)은 그대로 넘긴다. 엔진=codex 인데 Claude 값이 남아 있으면 빈칸으로 본다.
+    model, _model_how = resolve_codex(
+        branch_model or proj_settings.get("model") or proj_settings.get("codex_model"),
+        codex_home or _codex_home(),
     )
-    # 엔진=codex인데 Claude 모델 코드가 남아있으면(과거 설정 잔재) 무시하고 Codex 기본값 사용.
-    if model and (model.startswith("claude") or model in ("opus", "sonnet", "haiku")):
+    if not model and _model_how != "other-provider":   # 다른 공급자 좌석(로컬 모델 등)에는 OpenAI 이름을 넘기지 않는다 — 그 좌석 설정의 모델로 돈다
         model = config.get("codex_default_model")
+        if model and model_families.is_claude_code(model):
+            model = None
     use_model_flag = bool(model)
     # effort: 브랜치 > 프로젝트 > 전역 config 순 (run_claude 와 동일 우선순위).
     # Codex 는 --effort 플래그가 없어 `-c model_reasoning_effort=<값>` 으로 넘긴다.

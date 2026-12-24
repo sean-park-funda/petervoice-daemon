@@ -13,7 +13,7 @@ HEARTBEAT 파일 + 최근 회차 결과)에서 「지금 처리할 일이 있나
   ③ HEARTBEAT 파일이 없거나 비어 있으면 정찰하지 않는다(기존 건너뛰기 규칙 그대로)
 
 config.json `heartbeat_scout` (전부 선택):
-  {"enabled": true, "model": "claude-sonnet-5-5", "effort": "medium", "max_turns": 10,
+  {"enabled": true, "model": "sonnet", "effort": "medium", "max_turns": 10,
    "timeout_sec": 300, "force_every": 4, "max_concurrent": 2, "transcript_keep_days": 7,
    "check_hint": true, "hint_min_quiet": 10, "hint_min_ratio": 0.4, "hint_every_hours": 24}
 헛깨움 안내(2026-12-16): 정찰이 깨운 본 세션이 「할 일 없음」으로 끝난 회차를 heartbeat-wakes.jsonl 에 세고, 많은 담당에게만
@@ -36,6 +36,7 @@ from daemon.globals import config, logger, CLAUDE_CMD, DAEMON_DIR, PROMPTS_DIR, 
 from daemon.limits import build_claude_env, seat_config_dir, account_cooldown_notice, resolve_account_name
 from daemon.supabase import get_project_dir, _fetch_project_settings, _fetch_recent_conversation, fetch_prompt_from_supabase
 from daemon.utils import _strip_ansi
+from daemon.models import resolve_claude
 
 LEDGER_PATH = DAEMON_DIR / "heartbeat-scout.jsonl"
 WAKES_PATH = DAEMON_DIR / "heartbeat-wakes.jsonl"
@@ -43,7 +44,7 @@ _CLEANUP_STAMP = DAEMON_DIR / "heartbeat-scout.cleanup"
 
 DEFAULTS = {
     "enabled": True,
-    "model": "claude-sonnet-5-5",
+    "model": "sonnet",  # 종류 — 실제 버전은 웹의 표가 정한다(daemon/models.py). 정식 ID 를 적으면 그대로 쓴다
     "effort": "medium",
     "max_turns": 10,
     "timeout_sec": 300,
@@ -235,7 +236,7 @@ def run_scout(project: str, task: dict, hb_name: str, hb_text: str, forced: bool
         sys_file.write_text(sys_text, encoding="utf-8")
 
         cmd = [CLAUDE_CMD, "-p", "--output-format", "stream-json", "--verbose",
-               "--model", str(st["model"]), "--max-turns", str(int(st["max_turns"])),
+               "--model", resolve_claude(str(st["model"])), "--max-turns", str(int(st["max_turns"])),
                "--allowedTools", "Read,Glob,Grep,Bash",
                "--append-system-prompt-file", str(sys_file)]
         if st.get("effort"):

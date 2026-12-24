@@ -17,6 +17,7 @@ from daemon.globals import (
     config, shutdown_event, logger,
 )
 from daemon.api import api_request
+from daemon.models import resolve_claude
 from daemon.supabase import get_project_dir
 
 SUMMON_POLL_INTERVAL = 10  # seconds
@@ -118,7 +119,7 @@ def _run_claude_once(prompt: str, system_prompt: str, cwd: str) -> str:
         "--dangerously-skip-permissions",
     ]
 
-    model = config.get("claude_model")
+    model = resolve_claude(config.get("claude_model"))
     if model:
         cmd.extend(["--model", model])
 

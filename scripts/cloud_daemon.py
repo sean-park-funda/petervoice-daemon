@@ -43,6 +43,7 @@ from pathlib import Path
 
 import cloud_container as ctr
 import external_notice
+import model_families
 import usage_api
 
 CONFIG_PATH = Path(os.environ.get("PV_CLOUD_CONFIG", "/etc/pv-cloud/config.json"))
@@ -964,11 +965,16 @@ def resolve_model_effort(user_id: int, project: str) -> tuple[str | None, str | 
             logger.warning(f"[model] resolve failed user={user_id} project={project}: {e}")
     model = model or config.get("claude_model")
     effort = effort or config.get("claude_effort")
-    # engine=codex 로 쓰던 프로젝트에 gpt-* 코드가 남아 있으면 claude CLI 가 거부한다 → 무시
-    if model and str(model).startswith("gpt-"):
+    # engine=codex 로 쓰던 프로젝트에 Codex 값(gpt-* · astra 등)이 남아 있으면 claude CLI 가 거부한다 → 무시
+    if model and model_families.is_codex_code(model):
         model = config.get("claude_model")
-        if model and str(model).startswith("gpt-"):
+        if model and model_families.is_codex_code(model):
             model = None
+    # 종류 이름(opus · fable · sonnet · haiku)은 웹의 표로 정식 ID 가 된다(2026-12-25 · model_families.py).
+    # 빈칸은 지금처럼 None → CLI 기본값: 클라우드 고객은 각자 요금제라 여기서 기본을 Opus 로 올리지 않는다.
+    if model:
+        model_families.configure(config.get("api_url"), logger=logger)
+        model = model_families.resolve_claude(model, default=False)
     return (str(model) if model else None, str(effort) if effort else None)
 
 
