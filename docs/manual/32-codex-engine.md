@@ -9,9 +9,20 @@ Peter Voice 데몬은 **Claude Code CLI**, **OpenAI Codex CLI**, 그리고 2026-
 
 | 엔진 | CLI | 모델 기본값 | 적합한 경우 |
 |------|-----|-----------|-----------|
-| `claude` | `@anthropic-ai/claude-code` | config `claude_model`, 없으면 `claude-opus-5-5`(러너 폴백) | 기본값, 코드 이해/수정 |
+| `claude` | `@anthropic-ai/claude-code` | 기본 종류(Opus)의 최신 버전 — 아래 「모델은 종류만 고른다」 | 기본값, 코드 이해/수정 |
 | `codex` | `@openai/codex` | OpenAI 기본값 | 맥 데몬 전용. 웹은 클라우드 유저의 새 프로젝트에 `codex` 를 기본값으로 저장하지만(2026-06-10 a7b37d6) **클라우드 데몬은 engine 을 보지 않고 항상 Claude 로 실행**한다 — 설정값과 실제 엔진이 다름(2026-10-15 확인) |
 | `gemini` | `@google/gemini-cli` | gemini-4-argon | 맥미니(셀프호스팅) 전용 파일럿. 클라우드 데몬은 미지원 |
+
+## 모델은 종류만 고른다 (2026-12-25)
+
+모델 선택 목록에는 **종류**만 있다 — Claude `Opus · Fable · Sonnet · Haiku`, Codex `Astra · Sol · Terra · Luna`. 같은 종류 안에서는 **항상 최신 버전**으로 돈다(예: Opus 를 골랐으면 5.6 이 나온 날부터 5.6). 옛 버전을 골라 두는 칸은 없다.
+
+- 저장값(`projects.model` · `branches.model`)은 종류 이름(`opus` · `fable` · `sonnet` · `haiku` · `astra` · `sol` · `terra` · `luna`)이고, 비어 있으면 기본 종류다. 우선순위는 브랜치 > 프로젝트 > 기본.
+- 종류가 지금 어느 버전인지는 웹의 표 한 곳이 정한다: `GET /api/models/current`(로그인 불필요). 데몬은 이 표를 10분마다 받아 정식 모델 ID 로 바꿔 CLI 에 넘긴다 — 맥에 깔린 CLI 판과 상관없이 모든 맥이 같은 버전으로 돈다. 표를 못 받으면 마지막으로 받은 표, 그것도 없으면 데몬에 든 값을 쓴다.
+- 그 맥의 CLI 가 새 버전을 아직 못 쓰면(오류 「There's an issue with the selected model」) 데몬이 그 맥에서만 1시간 동안 종류 이름으로 다시 띄운다(로그 `[models] … unavailable … retrying with alias`). 턴은 멈추지 않는다.
+- Codex 는 계정 플랜마다 쓸 수 있는 버전이 달라, 표의 버전이 그 계정 목록에 없으면 같은 종류에서 그 계정이 쓸 수 있는 가장 새 버전으로 돈다.
+- 예전에 버전까지 골라 둔 프로젝트는 화면에 「옛 버전」 줄로 보이다가, 종류를 다시 고르거나 운영자가 일괄 변환하면 종류 이름으로 바뀐다.
+- 화면 라벨의 숫자(「Opus 5.6」)는 지금 그 종류가 도는 버전을 보여 주는 표시일 뿐이다.
 
 ## 설정 방법
 
