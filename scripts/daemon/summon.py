@@ -17,6 +17,7 @@ from daemon.globals import (
     config, shutdown_event, logger,
 )
 from daemon.api import api_request
+from daemon.limits import add_sbin_path
 from daemon.models import resolve_claude
 from daemon.supabase import get_project_dir
 
@@ -129,6 +130,7 @@ def _run_claude_once(prompt: str, system_prompt: str, cwd: str) -> str:
             if "=" in line:
                 k, v = line.split("=", 1)
                 env[k] = v
+    add_sbin_path(env)   # 소환된 전문가도 도구 셸을 연다 — 옛 plist 맥에서 md5 · lsof 가 없던 것(limits.add_sbin_path)
 
     try:
         result = subprocess.run(

@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -436,6 +437,24 @@ def cdp_port_for_daemon(config: dict, uid: int | None = None) -> int:
     return CDP_PORT_BASE + uid
 
 
+def add_sbin_path(env: dict) -> dict:
+    """macOS: env 의 PATH 끝에 /usr/sbin · /sbin 을 채운다(이미 있으면 그대로 · PATH 가 없거나 비어 있으면 손대지 않는다).
+
+    옛 설치 plist 는 데몬 PATH 가 `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` 넷뿐이라 에이전트의 도구 셸에서
+    md5 · sysctl · lsof · mount · ping · ifconfig 가 command not found 였다(Sean 맥 12-18~24 한 주 58번 — evolution D-20261225-1).
+    pv-device-install.sh 는 둘을 넣지만 옛 plist 로 깔린 맥과 공유 맥 테넌트(provision-macuser.sh)는 넷뿐이라 여기서 채운다.
+    ~/.zshenv 로는 안 된다 — 좌석 셸 스냅샷의 `export PATH=` 가 뒤에서 덮는다. 끝에 붙이므로 이미 잡히던 명령은 바뀌지 않는다.
+    도구 셸을 여는 에이전트 CLI 를 띄우는 env 는 모두 이 함수를 지난다: build_claude_env(claude 공용) · claude_runner 의 codex · gemini ·
+    summon(소환 전문가). 새 실행 지점을 만들면 여기를 지나게 한다(scripts/test_sbin_path.py 가 env 를 만드는 곳의 수를 센다).
+    인증 확인 · 사용량 조회 · 사이트 빌드처럼 도구 셸을 열지 않는 곳은 지나지 않는다. 되돌리려면 부르는 네 곳을 뺀다.
+    """
+    path = env.get("PATH")
+    if sys.platform == "darwin" and path:
+        parts = path.split(":")
+        env["PATH"] = ":".join(parts + [d for d in ("/usr/sbin", "/sbin") if d not in parts])
+    return env
+
+
 def build_claude_env(config: dict, account_config_dir: str | None = None) -> dict[str, str]:
     """claude CLI 를 띄울 때 쓰는 공용 env.
 
@@ -445,6 +464,7 @@ def build_claude_env(config: dict, account_config_dir: str | None = None) -> dic
     """
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
     env["LANG"] = "en_US.UTF-8"
+    add_sbin_path(env)
     env.update(limit_env(config))
     if account_config_dir is None:
         account_config_dir = seat_config_dir("default", config)

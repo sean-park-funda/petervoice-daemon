@@ -21,7 +21,7 @@ from daemon.globals import (
     config, sessions_lock, shutdown_event, logger,
 )
 from daemon.limits import (
-    build_claude_env, detect_cap_hit, record_cap_hit, cap_notice,
+    build_claude_env, add_sbin_path, detect_cap_hit, record_cap_hit, cap_notice,
     detect_usage_limit, usage_limit_notice,
     start_account_cooldown, clear_account_cooldown, account_cooldown_notice,
     seat_config_dir, active_seat, run_seat_limit_hook,
@@ -1817,10 +1817,10 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
                 return (f"코덱스 좌석 {seat} 을(를) 지금 쓸 수 없어 이 턴을 돌리지 않았습니다 — {_seat_gone}.", None, [], False)
             return run_codex(_orig_prompt, project, _retry_count + 1)
-        codex_env = {
+        codex_env = add_sbin_path({
             **os.environ,
             "LANG": "en_US.UTF-8",
-        }
+        })
         if codex_home:
             codex_env["CODEX_HOME"] = codex_home
         # Inject OpenAI API key from daemon config if available
@@ -2215,6 +2215,7 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
             "GEMINI_CLI_TRUST_WORKSPACE": "true",   # 폴더 신뢰 프롬프트 없이 헤드리스 실행
             "NO_COLOR": "1",
         })
+        add_sbin_path(gemini_env)
 
         proc = subprocess.Popen(
             cmd,
