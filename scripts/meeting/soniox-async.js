@@ -16,6 +16,8 @@ const { spawn } = require("child_process");
 const API_BASE = "https://api.soniox.com";
 // Async diarization model. If Soniox changes the id, update here only.
 const ASYNC_MODEL = process.env.SONIOX_ASYNC_MODEL || "stt-async-v5";
+// Same as the web's live captions (lib/meeting/sttOptions.ts) — keep the two in step.
+const ASYNC_LANGUAGE_HINTS = ["ko", "en"];
 
 function authHeaders(apiKey, extra = {}) {
   return { Authorization: `Bearer ${apiKey}`, ...extra };
@@ -135,7 +137,11 @@ async function transcribeFile(apiKey, filePath, opts = {}) {
       file_id: fileId,
       model: ASYNC_MODEL,
       enable_speaker_diarization: true,
-      // language auto-detected (multilingual model, no Korean penalty)
+      // Hints, not a lock: other languages are still transcribed. Without them
+      // the language guess can land on another script for Korean speech
+      // (2026-12-26: live captions on a Quest 2 headset came out in Arabic
+      // script — the live path got the same hints in web 64bba373).
+      language_hints: ASYNC_LANGUAGE_HINTS,
     });
     transcriptionId = tr.id;
 
