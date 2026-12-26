@@ -1,6 +1,7 @@
 """Session management: load/save sessions, handle resets, session summaries."""
 
 import os
+import re
 import json
 import subprocess
 import threading
@@ -165,6 +166,17 @@ _EXCERPT_MEMO_HEADS = (LOST_SESSION_HEAD, STALE_RESET_HEAD, ENGINE_SWITCH_HEAD)
 _EXCERPT_MEMO_OLDER_NOTES = (LOST_SESSION_OLDER_NOTE, STALE_RESET_OLDER_NOTE, ENGINE_SWITCH_OLDER_NOTE)
 
 
+_EXCERPT_MSG_RE = re.compile(r"(?m)^(?=\[(?:유저|클로드)\] )")
+
+
+def recent_excerpt_title(conv: str, turns: int, max_chars: int) -> str:
+    """발췌 제목 줄. 「실린 메시지 N개 · 본문 속 줄머리는 │ 뒤에」를 적어 둔다 — 붙일 때(memo_view) 이 줄이 있고 조각 수가 N 인 발췌만
+    메시지 단위로 줄인다. conv 는 `_fetch_recent_conversation` 이 만든 것이어야 한다(본문 속 `[유저] ` 줄머리를 「│ 」 뒤로 민다)."""
+    n = len(_EXCERPT_MSG_RE.findall(conv))
+    return (f"## 최근 대화 {turns}건 (발췌 — 메시지당 앞 {max_chars:,}자까지, 잘린 메시지는 [잘림] 표시 · 실린 메시지 {n}개 · "
+            "본문 속 줄머리 [유저]·[클로드] 는 「│ 」 뒤에 인용)\n")
+
+
 def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, now: str,
                               head: str = LOST_SESSION_HEAD, intro: str = LOST_SESSION_INTRO,
                               older_note: str = LOST_SESSION_OLDER_NOTE) -> str:
@@ -179,7 +191,7 @@ def compose_lost_session_memo(conv: str, prev: str, turns: int, max_chars: int, 
     conv = conv.replace(mark, mark.replace("## ", "## (인용) ", 1))
     memo = (f"{head} (저장 {now})\n"
             f"{intro}\n\n"
-            f"## 최근 대화 {turns}건 (발췌 — 메시지당 앞 {max_chars:,}자까지, 잘린 메시지는 [잘림] 표시)\n{conv}")
+            f"{recent_excerpt_title(conv, turns, max_chars)}{conv}")
     older = (prev or "").strip()
     if older.startswith(_EXCERPT_MEMO_HEADS):
         at = older.find(LOST_SESSION_OLDER_MARK)
@@ -573,8 +585,7 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
             if switch_to:
                 combined = f"{switch_summary_head(switch_to[0], switch_to[1], datetime.now().strftime('%Y-%m-%d %H:%M'))}\n\n{summary_text}"
             if recent_raw:
-                combined += (f"\n\n## 최근 대화 {recent_turns}건 (발췌 — 메시지당 앞 {recent_max_chars:,}자까지, "
-                             f"잘린 메시지는 [잘림] 표시)\n{recent_raw}")
+                combined += f"\n\n{recent_excerpt_title(recent_raw, recent_turns, recent_max_chars)}{recent_raw}"
             combined += source_note
             if _save_session_summary(project, combined):
                 out["kind"] = "summary"
@@ -756,11 +767,169 @@ def reset_gemini_session(project: str, reason: str = ""):
         logger.info(f"Gemini session reset for {project}" + (f" ({reason})" if reason else ""))
 
 
+# ── 인계 메모를 줄여서 붙이기 (2026-12-27 · coo #1621 측정 A안) ─────────────────────────────────────────
+# 메모는 새 세션의 시스템 프롬프트에 붙어 그 세션의 모든 호출에 실린다(이 맥 12/19~26: 호출당 17,908자). 발췌 20건을 오래된 답변까지
+# 3,000자씩 싣고 있었고, 요약 없이 리셋한 메모는 「새 발췌 + 그 전 메모」라 같은 메시지가 두 번 실리기도 했다(323개 중 72개).
+# **서버에 저장된 메모에서는 아무것도 빼지 않고 붙일 때만 줄인다**(memo_view) — 저장할 때 줄이면 요약 없는 리셋이 거듭될 때 지운 메시지의
+# 유일한 사본이 다음 번에 함께 사라진다(12-27 리뷰에서 재현). 붙일 때 줄이면 끄는 즉시 저장된 모양으로 돌아간다.
+#  ① 겹침: 그 전 메모의 끝과 새 발췌의 앞이 **이어져 글자까지 같은 조각들**이면 옛 쪽에서 뺀다. 글자가 같은 것만 빼므로 메모가 어떤 모양이든 한다.
+#  ② 길이: 최근 8건은 그대로, 그 앞은 유저 글 1,500 · 자동 메시지(릴레이 · 하트비트) 400 · 답변 400자. 그 전 메모의 옛 발췌는 전부 「그 앞」.
+#     **조각이 곧 메시지라고 믿을 수 있는 발췌에만 한다** — 제목 줄에 「실린 메시지 N개 · 본문 속 줄머리는 │ 뒤에」가 있고 조각 수가 N 인 것
+#     (recent_excerpt_title · supabase.quote_body_tags, 12-27 이후 저장분). 그 전에 저장된 발췌는 본문 속 `[유저] ` 줄이 조각으로 갈려,
+#     줄이면 「아래는 예시」 같은 설명이 떨어져 나가고 인용만 유저의 말처럼 남는다(12-27 리뷰에서 재현) — 그런 발췌는 길이를 줄이지 않는다.
+# 요약 글 · 「원본 기록」 줄 · 층 안내는 건드리지 않는다. 측정(메모 있는 세션 323 · 호출 20,434): 메모 −34% · 호출당 −4.1천 토큰,
+# 잘린 것에만 있던 경로 · 번호를 뒤에 쓴 세션 7/323. 끄기: config `session_recent_taper: false`(①은 잃는 것이 없어 늘 한다).
+RECENT_TAPER_DEFAULTS = {"full": 8, "user": 1500, "auto": 400, "reply": 400}
+_RECENT_TAPER_KEYS = {"full": "session_recent_full_turns", "user": "session_recent_older_user_chars",
+                      "auto": "session_recent_older_auto_chars", "reply": "session_recent_older_reply_chars"}
+# 자동 메시지 판정은 글머리로만 한다(대화 조회 API 는 유저/봇만 구분한다)
+_AUTO_MESSAGE_HEADS = ("[relay", "[외부 relay", "[heartbeat", "[stall-check", "[카톡", "[작업", "[사실", "[자료수신")
+_EXCERPT_TITLE_RE = re.compile(r"(?m)^## 최근 대화 \d+건 \(발췌[^\n]*· 실린 메시지 (\d+)개 · [^\n]*「│ 」[^\n]*\n")
+_ANY_TITLE_RE = re.compile(r"(?m)^## 최근 대화 \d+건 \(발췌")       # 옛 모양 · 새 모양 가리지 않고
+_EXCERPT_CUT_RE = re.compile(r" …\[잘림: 원문 ([\d,]+)자 중 앞 ([\d,]+)자만 표시\]$")
+_TITLE_SIZE_RE = re.compile(r"메시지당 앞 ([\d,]+)자까지")
+_SOURCE_NOTE_HEAD = "\n\n## 원본 기록\n"
+_OLDER_CUT_HEAD = "\n…[잘림: 그 전 메모 "
+_OLDER_CUT_LINE_RE = re.compile(r"…\[잘림: 그 전 메모 [\d,]+자 중 앞 [\d,]+자만 표시\]")
+
+
+def recent_taper(cfg: dict | None = None) -> dict | None:
+    """붙일 때 발췌를 줄이는 설정 — 꺼져 있으면 None. 숫자가 아닌 값은 기본값으로 둔다."""
+    cfg = config if cfg is None else cfg
+    on = cfg.get("session_recent_taper", True)
+    if on is False or on == 0 or (isinstance(on, str) and on.strip().lower() in ("false", "off", "no", "0")):
+        return None
+    out = {}
+    for name, key in _RECENT_TAPER_KEYS.items():
+        try:
+            out[name] = max(0 if name == "full" else 1, int(cfg.get(key, RECENT_TAPER_DEFAULTS[name])))
+        except (TypeError, ValueError, OverflowError):
+            out[name] = RECENT_TAPER_DEFAULTS[name]
+    return out
+
+
+def _split_memo_layer(text: str) -> dict:
+    """메모 한 층 → head(발췌 앞 글) · pieces(`[유저] ` · `[클로드] ` 로 시작하는 조각, 뒤따르는 줄바꿈까지) · foot(꼬리 줄) ·
+    cut(4만 자 상한에서 잘린 층) · verified · max(저장할 때의 메시지당 상한). head + pieces + foot 을 이어 붙이면 원문과 같다.
+    verified = 조각이 곧 메시지다: 새 모양 제목 줄 바로 다음 줄이 메시지이고 그 뒤 조각 수가 제목에 적힌 수와 맞는다(잘린 층은 그 이하).
+    요약 글 안에 제목 줄을 인용한 것이 있어도 진짜 제목은 마지막 것이다 — 진짜 제목 뒤에는 줄머리 표시가 메시지에만 오고 제목 줄은 다시 없다.
+    줄여서 붙인 글은 제목 줄이 바뀌어 있어(「…자까지」 없음 · 겹침을 뺀 층은 수가 안 맞음) 다시 넣어도 verified 가 아니다 — 두 번 줄지 않는다.
+    verified 가 아니면 pieces 는 층 전체를 줄머리 표시로 가른 것 — 겹침 비교(글자가 통째로 같은지)에만 쓴다."""
+    foot, cut = "", False
+    at = text.rfind(_OLDER_CUT_HEAD)      # 꼬리는 층의 맨 끝에 있을 때만 꼬리다
+    if at >= 0 and _OLDER_CUT_LINE_RE.fullmatch(text[at + 1:].rstrip()):
+        foot, text, cut = text[at:], text[:at], True
+    at = text.rfind(_SOURCE_NOTE_HEAD)
+    if at >= 0 and "\n" not in text[at + len(_SOURCE_NOTE_HEAD):].rstrip():
+        foot, text = text[at:] + foot, text[:at]
+    title = None
+    for m in _EXCERPT_TITLE_RE.finditer(text):
+        if text.startswith(("[유저] ", "[클로드] "), m.end()):
+            title = m
+    if title is not None:
+        pieces = _EXCERPT_MSG_RE.split(text[title.end():])[1:]
+        size = _TITLE_SIZE_RE.search(title.group(0))
+        declared = int(title.group(1))
+        # 제목 뒤에 발췌 제목 줄이 또 있으면 이 후보는 요약 글 속 인용이다(진짜 발췌의 본문은 그런 줄을 「│ 」 뒤로 민다)
+        if size and not _ANY_TITLE_RE.search(text, title.end()) and (len(pieces) == declared or (cut and 0 < len(pieces) <= declared)):
+            return {"head": text[:title.end()], "pieces": pieces, "foot": foot, "cut": cut, "verified": True,
+                    "max": int(size.group(1).replace(",", ""))}
+    parts = _EXCERPT_MSG_RE.split(text)
+    return {"head": parts[0], "pieces": parts[1:], "foot": foot, "cut": cut, "verified": False, "max": 0}
+
+
+def _overlap_run(older: list[str], newer: list[str]) -> int:
+    """옛 발췌의 끝과 새 발췌의 앞이 이어져 겹치는 조각 수(글자가 통째로 같을 때만). 두 발췌는 같은 대화의 창이라 겹침은 늘 이 모양이다.
+    한 건만 겹치고 그것이 짧은 글(「응」 · 「진행해」)이면 우연히 같은 다른 메시지일 수 있어 겹침으로 보지 않는다.
+    문구가 고정된 글(하트비트와 「할 일 없음」)은 다른 때의 것이어도 이어져 같으면 빠진다 — 글자가 같아 읽는 쪽이 잃는 것은 횟수뿐이다."""
+    a = [x.rstrip() for x in older]
+    b = [x.rstrip() for x in newer]
+    for k in range(min(len(a), len(b)), 0, -1):
+        if a[-k:] == b[:k]:
+            return k if (k >= 2 or len(a[-1]) >= 40) else 0
+    return 0
+
+
+def _older_limit(piece: str, taper: dict) -> int:
+    if piece.startswith("[클로드] "):
+        return taper["reply"]
+    return taper["auto"] if piece[len("[유저] "):].startswith(_AUTO_MESSAGE_HEADS) else taper["user"]
+
+
+def _cap_excerpt_piece(piece: str, taper: dict, stored_max: int) -> str:
+    """발췌 메시지 하나를 「그 앞」 상한으로 줄인다. 저장할 때 이미 잘린 메시지는 [잘림] 표시의 원문 길이를 물려받는다 —
+    표시가 저장 상한과 맞을 때만(유저가 붙여 넣은 글 끝의 같은 모양 표시를 원문 길이로 읽지 않게)."""
+    body = piece.rstrip("\n")
+    tail = piece[len(body):]
+    cut = body.index("] ") + 2
+    tag, text = body[:cut], body[cut:]
+    lim = _older_limit(piece, taper)
+    total = len(text)
+    m = _EXCERPT_CUT_RE.search(text)
+    if m:
+        orig, shown = (int(x.replace(",", "")) for x in m.groups())
+        if shown == stored_max and orig > shown and m.start() >= shown:
+            total, text = orig, text[:m.start()]
+    if len(text) <= lim:
+        return piece
+    return f"{tag}{text[:lim].rstrip()} …[잘림: 원문 {total:,}자 중 앞 {lim:,}자만 표시]{tail}"
+
+
+def _taper_title(head: str, taper: dict, full: int, stored_max: int) -> str:
+    """발췌 제목 줄(head 의 마지막 줄)의 「메시지당 앞 N자까지」를 실제로 붙는 모양으로 고친다 — 조각마다의 [잘림] 표시와 어긋나지 않게.
+    저장 상한보다 큰 설정값은 저장 상한으로 적는다(저장분이 이미 그만큼만 갖고 있다)."""
+    lim = {k: min(taper[k], stored_max) for k in ("user", "auto", "reply")}
+    older = f"유저 글 {lim['user']:,}자 · 릴레이·하트비트 {lim['auto']:,}자 · 답변 {lim['reply']:,}자까지"
+    at = head.rfind("\n", 0, len(head) - 1) + 1
+    new = _TITLE_SIZE_RE.sub((lambda m: f"최근 {full}건은 메시지당 앞 {m.group(1)}자, 그 앞은 {older}") if full > 0 else older, head[at:], count=1)
+    return head[:at] + new
+
+
+def memo_view(memo: str, taper: dict | None) -> str:
+    """저장된 인계 메모 → 새 세션에 붙일 모양. 순수 함수 — 저장분은 바꾸지 않는다. 바꿀 것이 없으면 받은 그대로 돌려준다."""
+    at = memo.find(LOST_SESSION_OLDER_MARK)
+    a = _split_memo_layer(memo if at < 0 else memo[:at])
+    b = _split_memo_layer(memo[at + len(LOST_SESSION_OLDER_MARK):]) if at >= 0 else None
+    h1, p1 = a["head"], a["pieces"]
+    h2, p2 = (b["head"], list(b["pieces"])) if b else ("", [])
+    # 4만 자 상한에서 잘린 층의 마지막 조각은 끊긴 메시지다 — 겹침 비교에도 줄이기에도 넣지 않고 그대로 둔다
+    tail2 = [p2.pop()] if (b and b["cut"] and p2) else []
+    dup = _overlap_run(p2, p1) if p1 and p2 else 0
+    if dup:
+        p2 = p2[:-dup]
+    changed = dup > 0
+    if taper:
+        full = taper["full"]
+        if a["verified"]:
+            c1 = [(_cap_excerpt_piece(x, taper, a["max"]) if i < len(p1) - full else x) for i, x in enumerate(p1)]
+            if c1 != p1:
+                h1, p1, changed = _taper_title(h1, taper, full, a["max"]), c1, True
+        if b and b["verified"]:
+            keep2 = max(0, full - len(a["pieces"]))     # 새 발췌가 「최근 그대로」 몫을 다 못 채우면 옛 발췌 끝에서 채운다
+            c2 = [(_cap_excerpt_piece(x, taper, b["max"]) if i < len(p2) - keep2 else x) for i, x in enumerate(p2)]
+            if c2 != p2:
+                h2, p2, changed = _taper_title(h2, taper, keep2, b["max"]), c2, True
+    if not changed:
+        return memo
+    out = h1 + "".join(p1) + a["foot"]
+    if b is not None:
+        note = f"(여기 있던 {dup}건은 위 최근 대화와 같아 뺐습니다)" + ("\n" if tail2 else "") if dup else ""   # 뺀 자리에 한 줄
+        out += LOST_SESSION_OLDER_MARK + h2 + "".join(p2) + note + "".join(tail2) + b["foot"]
+    return out
+
+
 def _build_session_context_prompt(project: str) -> str:
     """Build a session context prompt from saved summary."""
     summary = _fetch_session_summary(project)
     if not summary or len(summary.strip()) < 20:
         return ""
+    try:
+        view = memo_view(summary, recent_taper())      # 붙일 때만 줄인다 — 저장분은 그대로(위 「인계 메모를 줄여서 붙이기」)
+        if view != summary:
+            logger.info(f"[memo] {project} view {len(summary):,} → {len(view):,} chars")
+            summary = view
+    except Exception as e:  # noqa: BLE001 — 줄이다 틀어지면 저장된 그대로 붙인다(메모 없이 여는 것보다 긴 편이 낫다)
+        logger.warning(f"[memo] could not shorten the memo for {project}, injecting as stored: {e}")
     # 요약은 기계가 만든 것이라 틀릴 수 있다. 새 세션이 그대로 믿고 작업해 유저가 확정한
     # 내용과 다른 결과물을 만든 사고가 있었다 (티켓 #29) → 원본과 대조하는 방법을 함께 준다.
     playbook_note = ""
