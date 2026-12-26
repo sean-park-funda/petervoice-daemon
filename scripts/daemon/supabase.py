@@ -4,6 +4,7 @@ All DB access goes through PeterVoice web API (/api/bot/*) — no direct Supabas
 """
 
 import os
+import re
 import json
 import time
 
@@ -316,12 +317,25 @@ def clear_stop_requested(user_id: int):
     api_request(api_key, "PATCH", "/api/bot/status", body={"stop_requested": False, "stop_requested_at": None, "stop_project": None}, timeout=5)
 
 
+_BODY_TAG_RE = re.compile(r"(?m)^(?=\[(?:유저|클로드)\] |## 그 전에 저장돼 있던 인계 메모|## 최근 대화 \d+건 \(발췌)")
+
+
+def quote_body_tags(text: str) -> str:
+    """메시지 본문 안에서 `[유저] ` · `[클로드] ` 로 시작하는 줄에 「│ 」 를 붙인다(첫 줄은 호출자가 표시를 붙이므로 그대로).
+    발췌는 줄머리의 이 표시로 메시지를 가른다 — 본문에 같은 모양의 줄이 있으면(대화를 인용한 답 · 릴레이) 읽는 쪽이 별개의 메시지로 알고,
+    앞뒤를 줄일 때 「이것은 예시」라는 설명이 떨어져 나가 인용이 유저의 지시처럼 읽힌다(2026-12-27 리뷰).
+    인계 메모의 층 표지 줄 · 발췌 제목 줄과 같은 모양의 본문 줄도 민다 — 메모를 다루는 대화의 발췌가 엉뚱한 데서 층 · 발췌로 갈리지 않게."""
+    head, sep, rest = text.partition("\n")
+    return text if not sep else head + sep + _BODY_TAG_RE.sub("│ ", rest)
+
+
 def _fetch_recent_conversation(project: str, limit: int = 10, max_chars: int = 500, none_on_error: bool = False) -> str | None:
     """Fetch recent messages for a project to provide context.
 
     메시지당 max_chars 자만 남긴다. 잘린 메시지는 몇 자 중 몇 자가 남았는지 표시해서,
     이 텍스트를 읽는 모델이 '...' 뒤를 추측으로 채우지 않게 한다 (티켓 #29, 2026-10-08:
     리셋 인계 요약이 500자에서 잘린 시나리오 표의 뒷부분을 지어내 '확정'으로 넘김).
+    본문 속에서 `[유저] ` · `[클로드] ` 로 시작하는 줄은 「│ 」 뒤로 민다(quote_body_tags) — 줄머리의 이 표시는 메시지의 시작에만 온다.
     none_on_error=True 면 조회 실패(서버 무응답 · 응답에 messages 없음)는 None, 대화가 정말 없으면 "" —
     「못 읽었다」를 「남길 대화가 없다」로 보고 메모 없이 리셋하지 않게(2026-12-05). 기본은 둘 다 "".
     """
@@ -347,5 +361,5 @@ def _fetch_recent_conversation(project: str, limit: int = 10, max_chars: int = 5
         if text and not text.startswith("🔧"):
             if len(text) > max_chars:
                 text = text[:max_chars] + f" …[잘림: 원문 {len(text):,}자 중 앞 {max_chars:,}자만 표시]"
-            lines.append(f"[{role}] {text}")
+            lines.append(f"[{role}] {quote_body_tags(text)}")
     return "\n".join(lines)

@@ -479,6 +479,8 @@ try:
     check("전환 요약 — 회고 지시 · 도구 권한 없이 요약만", "회고" not in prompt and "--dangerously-skip-permissions" not in _popen["cmd"])
     check("전환 요약 — 메모가 전환 머리말로 시작하고 요약 · 최근 대화가 이어진다",
           _stored[0].startswith(ss.ENGINE_SWITCH_SUMMARY_HEAD) and _SUM in _stored[0] and "## 최근 대화 20건" in _stored[0])
+    check("전환 요약 — AI 요약 저장 길의 발췌 제목은 새 모양(실린 메시지 수 · 인용 안내)이라 붙일 때 줄일 수 있다",
+          ss._split_memo_layer(_stored[0])["verified"] and "· 실린 메시지 " in _stored[0], _stored[0][-300:])
     _stored.clear()
     _sp.Popen = lambda cmd, **k: _FakeProc(_err)
     out = {}
