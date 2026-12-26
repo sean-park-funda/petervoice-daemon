@@ -376,9 +376,11 @@ SEAT_HOOK_TIMEOUT = 120
 SEAT_HOOK_MIN_GAP = 120   # 같은 자리로 2분 안에 다시 부르지 않는다 (교체할 곳이 없을 때 턴마다 도는 것 방지)
 
 
-def run_seat_limit_hook(limited_seat: str | None) -> str | None:
+def run_seat_limit_hook(limited_seat: str | None, plan_ended: bool = False) -> str | None:
     """한도에 걸린 자리에서 자동 교체를 시도한다. 자리가 바뀌었으면 새 자리 이름, 아니면 None.
 
+    plan_ended — 한도가 아니라 그 계정의 구독이 끝났다(is_plan_ended_error). 훅에 --plan-ended 를 붙여
+    그 자리로 되돌아오지 않게 한다(한도와 달리 기다려도 풀리지 않는다).
     동시에 여러 턴이 한도에 걸려도 훅은 한 번만 돈다 — 나머지는 락에서 기다렸다가 바뀐 자리를 받아 간다.
     """
     _live_seat_settings()  # config.json 이 바뀌었으면 훅 설정도 다시 읽는다
@@ -393,9 +395,9 @@ def run_seat_limit_hook(limited_seat: str | None) -> str | None:
         if now - _seat_hook_last.get(limited_seat, 0.0) < SEAT_HOOK_MIN_GAP:
             return None
         _seat_hook_last[limited_seat] = now
-        logger.warning(f"[seat] 자리 {limited_seat} 한도 — 자동 교체 훅 실행")
+        logger.warning(f"[seat] 자리 {limited_seat} {'구독 끝남' if plan_ended else '한도'} — 자동 교체 훅 실행")
         try:
-            r = subprocess.run(shlex.split(hook) + ["--limited-seat", limited_seat],
+            r = subprocess.run(shlex.split(hook) + ["--limited-seat", limited_seat] + (["--plan-ended"] if plan_ended else []),
                                capture_output=True, text=True, timeout=SEAT_HOOK_TIMEOUT)
             tail = (r.stdout or "").strip().splitlines()[-1:] or (r.stderr or "").strip().splitlines()[-1:]
             logger.info(f"[seat] 훅 종료 rc={r.returncode} {tail[0][:200] if tail else ''}")
@@ -650,6 +652,18 @@ def detect_usage_limit(text: str) -> dict | None:
         kind = "model" if _MODEL_LABEL_RE.match(label) else "session"
         return {"kind": kind, "label": label, "resets": resets}
     return None
+
+
+# 구독이 끝났거나 결제가 밀린 계정 (CLI 2.1.358 문구 셋 — 개인 · 조직 · 요금제에 Claude Code 없음).
+# 한도도 인증 만료도 아니라 어느 분기에도 안 걸렸다: 2026-12-26 해지된 계정 자리에서 14:02~14:19 턴 4번이 이 문구로 끝났고
+# 자리는 그대로였다. 자리가 여럿인 맥은 다른 자리로 옮겨 같은 턴을 다시 돌리고, 없으면 원문 안내가 그대로 나간다(결제 링크 포함).
+_PLAN_ENDED_RE = re.compile(
+    r"can['’]t use your Claude subscription|Claude Code isn['’]t included in your plan", re.I)
+
+
+def is_plan_ended_error(text: str) -> bool:
+    """CLI 오류 원문이 「이 계정의 구독으로는 못 돈다」인가. 오류로 확정된 글(result is_error · stderr)에만 쓴다."""
+    return bool(text and _PLAN_ENDED_RE.search(text))
 
 
 def start_account_cooldown(reason: str, resets: str = "", account: str = "default",

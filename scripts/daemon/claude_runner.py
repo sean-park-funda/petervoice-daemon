@@ -22,7 +22,7 @@ from daemon.globals import (
 )
 from daemon.limits import (
     build_claude_env, add_sbin_path, detect_cap_hit, record_cap_hit, cap_notice,
-    detect_usage_limit, usage_limit_notice,
+    detect_usage_limit, usage_limit_notice, is_plan_ended_error,
     start_account_cooldown, clear_account_cooldown, account_cooldown_notice,
     seat_config_dir, active_seat, run_seat_limit_hook,
     account_policy, account_mismatch_warning, resolve_account_name,
@@ -275,18 +275,21 @@ def build_project_prompt(project: str) -> str:
     return apply_roster_placeholder(combined)
 
 
-def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api_key: str, stream_to_chat: bool) -> bool:
-    """계정(세션·주간) 한도에 걸렸을 때 자동 교체 훅을 돌린다. 다른 자리로 옮겨졌으면 True → 호출부가 같은 턴을 재시도.
+def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api_key: str, stream_to_chat: bool,
+                           plan_ended: bool = False) -> bool:
+    """계정(세션·주간) 한도에 걸렸거나 그 계정의 구독이 끝났을 때(plan_ended) 자동 교체 훅을 돌린다.
+    다른 자리로 옮겨졌으면 True → 호출부가 같은 턴을 재시도.
     한 턴에서 한 번만(재시도한 턴이 또 걸리면 쿨다운 경로). 훅이 없는 머신(고객 전부)은 항상 False."""
     if limit_retry or not seat:
         return False
-    new_seat = run_seat_limit_hook(seat)
+    new_seat = run_seat_limit_hook(seat, plan_ended=plan_ended)
     if not new_seat:
         return False
-    logger.warning(f"[seat] {project}: 자리 {seat} 한도 → {new_seat} 로 옮겨 같은 턴 재시도")
+    why = "구독 끝남" if plan_ended else "한도"
+    logger.warning(f"[seat] {project}: 자리 {seat} {why} → {new_seat} 로 옮겨 같은 턴 재시도")
     if stream_to_chat:
         api_request(api_key, "POST", "/api/bot/reply", {
-            "text": f"(클로드 계정 한도 — 자리 {seat} → {new_seat} 로 자동 교체해 다시 시도합니다)",
+            "text": f"(클로드 계정 {why} — 자리 {seat} → {new_seat} 로 자동 교체해 다시 시도합니다)",
             "project": project, "is_final": False,
         })
     return True
@@ -1034,6 +1037,16 @@ def _run_claude(
                                 session_key_override=session_key_override, prompt_override=prompt_override, stream_to_chat=stream_to_chat,
                                 segments_out=segments_out)
                         return ("(Anthropic 서버 과부하 - 잠시 후 다시 시도해주세요)", new_session_id, tool_lines, False)
+                    # 이 계정의 구독이 끝났다 — 옮길 자리가 있으면 옮겨 같은 턴을 다시 돌린다.
+                    # 옮길 곳이 없으면(자리 · 훅이 없는 고객 맥 포함) 지금처럼 CLI 원문(결제 안내)이 답으로 나간다.
+                    if is_plan_ended_error(error_text) and _switch_seat_and_retry(
+                            _seat, _limit_retry, project, api_key, stream_to_chat, plan_ended=True):
+                        _reap()
+                        _release_semaphore()
+                        return run_claude(prompt, project, _retry_count, 0,
+                            session_key_override=session_key_override, prompt_override=prompt_override,
+                            stream_to_chat=stream_to_chat, segments_out=segments_out,
+                            model_override=model_override, _limit_retry=_limit_retry + 1)
                     # 계정 사용 한도 — 세션 리셋도 재시도도 답이 아니다. 모델별이면 갈아타고,
                     # 세션창이면 리셋까지 전역으로 멈춘다. (2026-08-16~18 실사고, limits.py 주석 참조)
                     _limit = detect_usage_limit(error_text)
@@ -1149,6 +1162,13 @@ def _run_claude(
                 return run_claude(prompt, project, _retry_count + 1, 0,
                     session_key_override=session_key_override, prompt_override=prompt_override, stream_to_chat=stream_to_chat,
                                 segments_out=segments_out)
+            if is_plan_ended_error(stderr_output) and _switch_seat_and_retry(
+                    _seat, _limit_retry, project, api_key, stream_to_chat, plan_ended=True):
+                _release_semaphore()
+                return run_claude(prompt, project, _retry_count, 0,
+                    session_key_override=session_key_override, prompt_override=prompt_override,
+                    stream_to_chat=stream_to_chat, segments_out=segments_out,
+                    model_override=model_override, _limit_retry=_limit_retry + 1)
             # 한도 문구가 stderr 로만 새는 경우(스트림에 result 이벤트가 안 온 턴)도 같이 잡는다
             _limit = detect_usage_limit(stderr_output)
             if _limit:
