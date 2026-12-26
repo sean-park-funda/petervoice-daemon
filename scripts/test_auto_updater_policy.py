@@ -243,6 +243,280 @@ try:
 except PermissionError:
     check(True, "other OSError subclasses propagate immediately")
 
+# ── 4. 실행 파일이 '있는데 못 도는' 경우 — npm 이 남긴 글자 파일(Errno 8), 2026-12-05 안형수 대표 맥 85분 정지 ──
+print("\n[stub binary: Errno 8 Exec format error]")
+import errno as _errno
+import time as _time
+
+STUB = "Error: claude native binary not installed.\n\nEither postinstall did not run or the platform package is missing.\n"
+
+def fresh_updater():
+    u = AutoUpdater()
+    u._claude_policy = CliUpdatePolicy(boot_grace_sec=0)
+    return u
+
+with tempfile.TemporaryDirectory() as td:
+    env = {"PATH": td}
+    stub = Path(td) / "claude"
+    stub.write_text(STUB); stub.chmod(0o755)          # 셔뱅 없는 글자 파일 + 실행 권한 = 그날의 bin/claude.exe
+    u = fresh_updater()
+    try:
+        v = u._claude_version(env)
+        check(v == "", "stub file → _claude_version returns '' instead of raising OSError")
+    except OSError as e:
+        check(False, f"stub file must not raise out of _claude_version ({e})")
+    check(u._claude_exec_errno == _errno.ENOEXEC, f"errno remembered as ENOEXEC (got {u._claude_exec_errno})")
+    check(u._claude_present(env) == str(stub), "stub is 'present' — this is why the Errno 2 path never saw it")
+
+    repairs = []
+    u._repair_claude_cli = lambda _e, reason: repairs.append(reason)
+    u._latest_claude_version = lambda _e: (_ for _ in ()).throw(AssertionError("must not look for updates while broken"))
+    u._update_claude_cli(env)
+    check(repairs == [] and u._claude_broken_seen == 1, "first sighting of a non-runnable binary → counted, no repair yet")
+    u._update_claude_cli(env)
+    u._update_claude_cli(env)
+    check(repairs == [] and u._claude_broken_seen == 3,
+          "seen again within BROKEN_MIN_AGE (kicked checks come 20s apart) → still no repair: it may be someone's install mid-way")
+    u._claude_broken_since -= u.BROKEN_MIN_AGE + 1      # 처음 본 지 1분이 지났다
+    u._update_claude_cli(env)
+    check(len(repairs) == 1 and "Errno 8" in repairs[0], f"still a stub after the minimum watch → repair, reason names Errno 8: {repairs[-1:]}")
+
+    # 실행 확인이 제시간에 안 끝나면 '모름' — 깨짐으로 세지 않고, 예외로도 안 나간다(codex 점검이 이어서 돈다)
+    u3 = fresh_updater()
+    u3._claude_version = lambda _e, path="claude": (_ for _ in ()).throw(_sp.TimeoutExpired("claude", 10))
+    u3._repair_claude_cli = lambda _e, reason: repairs.append("timeout-must-not-repair")
+    try:
+        u3._update_claude_cli(env); u3._update_claude_cli(env); u3._update_claude_cli(env)
+        check(u3._claude_broken_seen == 0 and "timeout-must-not-repair" not in repairs,
+              "`claude --version` timing out (busy machine) is not counted as broken and does not raise")
+    except Exception as e:
+        check(False, f"timeout leaked out of _update_claude_cli: {e!r}")
+
+    # 멀쩡해지면 카운터가 풀리고, repair_only 점검은 새 버전을 찾지 않는다
+    stub.write_text("#!/bin/sh\necho \"9.9.9 (Claude Code)\"\n")
+    u2 = fresh_updater()
+    u2._claude_broken_seen = 1
+    u2._latest_claude_version = lambda _e: (_ for _ in ()).throw(AssertionError("repair_only must not query npm"))
+    u2._update_claude_cli(env, repair_only=True)
+    check(u2._claude_broken_seen == 0, "healthy binary resets the broken counter; repair_only stops before the update check")
+
+# 업데이트 직후 실행 파일이 글자 파일로 남는 그날의 순서: npm rc 0 → 실행 확인 실패 → 깨끗한 재설치 1회
+print("\n[update leaves a stub → clean reinstall in the same check]")
+def scripted_updater(versions, clean_result):
+    u = fresh_updater()
+    seq = list(versions)
+    u._claude_version = lambda _e, path="claude": seq.pop(0)
+    u._latest_claude_version = lambda _e: "2.1.337"
+    u._foreign_install = lambda _e: (False, "")
+    u._remove_stray_platform_packages = lambda _e: []
+    u._npm_install_claude = lambda _e, latest: (True, "")
+    u._claude_present = lambda _e: "/x/bin/claude"
+    calls = []
+    def clean(_e, latest):
+        calls.append(latest)
+        return clean_result
+    u._clean_reinstall_claude = clean
+    return u, calls
+
+_cmd_before = _g.CLAUDE_CMD
+try:
+    u, calls = scripted_updater(["2.1.336", ""], "2.1.337")
+    u._update_claude_cli({})
+    check(calls == ["2.1.337"], "broken right after the install → clean reinstall runs in the same check (no 85-minute wait)")
+    check(u._claude_policy._fail is None and u._claude_broken_seen == 0, "clean reinstall worked → no failure recorded")
+
+    u, calls = scripted_updater(["2.1.336", ""], "")
+    u._update_claude_cli({})
+    check(calls == ["2.1.337"] and u._claude_broken_seen == 2,
+          "clean reinstall failed too (network still down) → next check repairs at once, without waiting for two sightings")
+    check(u._claude_policy.decide_repair()[0], "…and the repair back-off has not been spent by the update path")
+
+    # npm 자체가 실패했는데 실행 파일이 못 도는 채로 남은 경우
+    u, calls = scripted_updater(["2.1.336", ""], "")
+    u._npm_install_claude = lambda _e, latest: (False, "npm error code 1: network")
+    u._update_claude_cli({})
+    check(calls == [] and u._claude_broken_seen == 2, "failed npm install that leaves the binary unusable → repair on the next check")
+    u, calls = scripted_updater(["2.1.336", "2.1.336"], "")
+    u._npm_install_claude = lambda _e, latest: (False, "npm error code 1: network")
+    u._update_claude_cli({})
+    check(u._claude_broken_seen == 0, "failed npm install that rolled back to a working binary → nothing to repair")
+finally:
+    _g.CLAUDE_CMD = _cmd_before
+
+# 우리 설치 직후 깨진 것을 직접 확인한 경우 — 다음 점검은 관측 시간을 기다리지 않는다
+with tempfile.TemporaryDirectory() as td:
+    stub = Path(td) / "claude"; stub.write_text(STUB); stub.chmod(0o755)
+    u = fresh_updater()
+    u._claude_broken_seen, u._claude_broken_confirmed = 2, True
+    repairs = []
+    u._repair_claude_cli = lambda _e, reason: repairs.append(reason)
+    u._update_claude_cli({"PATH": td})
+    check(len(repairs) == 1, "stub confirmed right after our own install → the very next check repairs (no extra minute)")
+
+# 다른 npm 이 claude-code 를 깔고 있는 중이면 끼어들지 않는다 (사람 · CLI 자체 갱신 · 같은 맥의 다른 계정 데몬)
+print("\n[another npm is installing → wait, bounded]")
+u = fresh_updater()
+u._foreign_install = lambda _e: (False, "")
+u._latest_claude_version = lambda _e: "2.1.337"
+cleaned = []
+u._clean_reinstall_claude = lambda _e, latest: cleaned.append(latest) or "2.1.337"
+u._claude_present = lambda _e: None
+u._other_npm_running = lambda: True
+u._repair_claude_cli({}, "binary missing (Errno 2)")
+u._repair_claude_cli({}, "binary missing (Errno 2)")
+check(cleaned == [] and u._claude_policy._repair_at is None, "another npm running → our repair waits (nothing removed, back-off untouched)")
+u._npm_busy_since -= u._install_timeout() + 1
+u._repair_claude_cli({}, "binary missing (Errno 2)")
+check(cleaned == ["2.1.337"], "…but only up to the install limit — a stuck npm does not block the repair forever")
+u = fresh_updater()
+check(u._other_npm_running() in (True, False), "_other_npm_running answers without raising on this machine")
+import re as _re
+for line, want in (("node /opt/homebrew/bin/npm install -g @anthropic-ai/claude-code@2.1.337 --no-audit", True),
+                   ("npm i -g @anthropic-ai/claude-code", True),
+                   ("npm rm -g @anthropic-ai/claude-code @anthropic-ai/claude-code-darwin-arm64", True),
+                   ("/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe -p hi", False),
+                   ("npm exec @anthropic-ai/claude-code", False),
+                   ("npm install -g @openai/codex", False)):
+    check(bool(_re.search(AutoUpdater._NPM_CLAUDE_RE, line)) is want, f"npm pattern {'matches' if want else 'ignores'}: {line[:60]}")
+
+# 깨끗한 재설치는 지우는 단계부터 '설치 중' — 그 사이 시작한 턴이 기다린다
+print("\n[clean reinstall marks install-in-flight from the removal step]")
+with tempfile.TemporaryDirectory() as td:
+    u = fresh_updater()
+    u._npm_root = lambda _e: td
+    u._claude_present = lambda _e: None
+    seen_flags = []
+    def _fake_run(cmd, **kw):
+        if cmd[:1] == ["npm"]:
+            seen_flags.append((cmd[1], _g.cli_install_inflight))
+        return _sp.CompletedProcess(cmd, 0, "", "")
+    _sp.run = _fake_run
+    try:
+        u._clean_reinstall_claude({"PATH": td}, "2.1.337")
+    finally:
+        _sp.run = _real_run
+    check([c for c, _ in seen_flags if c in ("rm", "install")] == ["rm", "install"] and all(f for _, f in seen_flags),
+          f"cli_install_inflight is up during npm rm and npm install ({seen_flags})")
+    check(_g.cli_install_inflight is False, "…and down again afterwards")
+
+# 다른 OS 계정이 깐 전역 설치 — 이 계정은 못 쓴다
+print("\n[install owned by another account]")
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td) / "lib" / "node_modules"
+    scope = root / "@anthropic-ai"
+    scope.mkdir(parents=True)
+    u = fresh_updater()
+    u._npm_root = lambda _e: str(root)
+    check(u._foreign_install({}) == (False, ""), "writable global root → ours")
+    if os.geteuid() != 0:
+        scope.chmod(0o555)
+        try:
+            foreign, owner = u._foreign_install({})
+            check(foreign and owner, f"read-only @anthropic-ai → foreign install, owner named ({owner})")
+            cleaned = []
+            u._clean_reinstall_claude = lambda _e, latest: cleaned.append(latest) or ""
+            u._latest_claude_version = lambda _e: "2.1.337"
+            u._repair_claude_cli({}, "binary at /x not runnable (Errno 8 Exec format error)")
+            check(cleaned == [] and u._claude_policy._repair_at is None,
+                  "repair is not attempted on someone else's install (no npm rm, back-off untouched)")
+            logged = u._foreign_logged_at
+            u._repair_claude_cli({}, "again")
+            check(u._foreign_logged_at == logged, "the 'cannot repair from this account' error is logged once per 30 minutes")
+            # 업데이트도 시도하지 않는다
+            u._claude_version = lambda _e, path="claude": "2.1.336"
+            installs = []
+            u._npm_install_claude = lambda _e, latest: installs.append(latest) or (True, "")
+            u._update_claude_cli({})
+            check(installs == [], "update is left to the owning account's daemon")
+        finally:
+            scope.chmod(0o755)
+    if os.geteuid() != 0:
+        bare = Path(td) / "bare" / "node_modules"      # @anthropic-ai 가 (주인 쪽 재설치 중이라) 잠깐 없는 순간
+        bare.mkdir(parents=True); bare.chmod(0o555)
+        try:
+            u._npm_root = lambda _e: str(bare)
+            check(u._foreign_install({})[0], "scope folder absent but the global root itself is read-only → still foreign")
+        finally:
+            bare.chmod(0o755)
+    u._npm_root = lambda _e: str(Path(td) / "nope")
+    check(u._foreign_install({}) == (False, ""), "no global root yet → not judged foreign (npm decides)")
+    u._npm_root = lambda _e: ""
+    check(u._foreign_install({}) == (False, ""), "npm root unknown → not judged foreign")
+
+# 턴 쪽: Errno 8 도 기다렸다 다시 시도하고, 실패할 때마다 업데이터를 깨운다
+print("\n[popen retry: Errno 8 · kick]")
+def enoexec(c):
+    raise OSError(_errno.ENOEXEC, "Exec format error", c[0])
+
+def _adv(c):
+    def _sleep(sec):
+        c.t += sec
+    return _sleep
+
+kicks = []
+n[0] = 0
+def stub_then_ok(c):
+    n[0] += 1
+    if n[0] < 4:
+        enoexec(c)
+    return "PROC"
+clk4 = Clock(0.0)
+res = popen_retry_missing_binary(stub_then_ok, ["claude"], retry_sec=30, interval=3,
+                                 sleep=_adv(clk4), clock=clk4, on_broken=lambda: kicks.append(clk4.t))
+check(res == "PROC" and n[0] == 4, f"Errno 8 is retried until the binary runs ({n[0]} attempts)")
+check(len(kicks) == 3, f"each failed attempt kicks the updater ({len(kicks)} kicks)")
+
+clk5 = Clock(0.0)
+try:
+    popen_retry_missing_binary(enoexec, ["claude"], retry_sec=9, interval=3, sleep=_adv(clk5), clock=clk5,
+                               on_broken=lambda: (_ for _ in ()).throw(RuntimeError("kick failed")))
+    check(False, "should have raised at retry_sec")
+except OSError as e:
+    check(e.errno == _errno.ENOEXEC and 9.0 <= clk5.t <= 12.0, f"still a stub at the deadline → the Errno 8 is raised ({clk5.t}s); a failing kick is ignored")
+
+clk6 = Clock(0.0)
+def stub_until_40(c):
+    if clk6.t < 40:
+        enoexec(c)
+    return "PROC"
+res = popen_retry_missing_binary(stub_until_40, ["claude"], retry_sec=6, interval=3, max_sec=120,
+                                 sleep=_adv(clk6), clock=clk6, extend_while=lambda: True)
+check(res == "PROC", f"repair in progress → the turn waits past retry_sec for a stub too ({clk6.t}s)")
+
+try:
+    popen_retry_missing_binary(lambda c: (_ for _ in ()).throw(OSError(_errno.EACCES, "Permission denied", c[0])), ["claude"], retry_sec=10)
+    check(False, "EACCES must propagate")
+except OSError as e:
+    check(e.errno == _errno.EACCES, "errors that waiting cannot fix (EACCES) still propagate immediately")
+
+# 업데이터: 점검 사이에 깨우면 CLI 만 당겨 본다 (간격 제한)
+print("\n[updater kick between checks]")
+u = fresh_updater()
+u.CHECK_INTERVAL = 0.5
+seen = []
+u._update_claude_cli = lambda _e, repair_only=False: seen.append(repair_only)
+_g.cli_check_kick.set()
+t0 = _time.monotonic()
+u._sleep_until_next_check()
+check(seen == [True], f"a kick runs one repair-only CLI check ({seen})")
+check(not _g.cli_check_kick.is_set(), "kick flag cleared")
+check(_time.monotonic() - t0 >= 0.45, "…and the sleep still lasts until the next regular check")
+seen.clear()
+u._last_kick_check = _time.monotonic()      # 방금 봤다 — 20초 안의 깨움은 건너뛴다
+_g.cli_check_kick.set()
+u._sleep_until_next_check()
+check(seen == [], "kicks inside KICK_MIN_INTERVAL are dropped (no check per retry)")
+seen.clear()
+u._last_kick_check = 0.0
+u._update_claude_cli = lambda _e, repair_only=False: (_ for _ in ()).throw(RuntimeError("boom"))
+_g.cli_check_kick.set()
+try:
+    u._sleep_until_next_check()
+    check(True, "an exception inside the kicked check does not kill the updater loop")
+except Exception as e:
+    check(False, f"kicked check leaked an exception: {e}")
+_g.cli_check_kick.clear()
+
 print()
 if FAILS:
     print(f"FAILED {len(FAILS)}: {FAILS}")

@@ -57,8 +57,10 @@ if ! curl -sf -m 2 "http://127.0.0.1:$CDP_PORT/json/version" >/dev/null 2>&1; th
   # 구글은 헤드리스 크롬의 로그인을 차단한다("브라우저 또는 앱이 안전하지 않을 수 있습니다") —
   # 헤드리스로 뜨면 구글/유튜브/애드센스/슬랙(구글 연동) 세션을 아예 복구할 수 없다.
   # 클라우드 컨테이너·리눅스는 화면이 없으므로 헤드리스를 유지한다.
-  if [ "$(uname)" = "Darwin" ] && [ -n "$(stat -f%Su /dev/console 2>/dev/null)" ] \
-     && [ "$(stat -f%Su /dev/console 2>/dev/null)" != "root" ]; then
+  # 화면(콘솔)의 주인이 나일 때만 일반 모드 — 공유 맥 테넌트(pv-*)처럼 다른 계정이 화면을 쓰는 중이면
+  # 내 계정은 창을 띄울 수 없어 크롬이 뜨지 않는다 (2026-12-14 지원#255).
+  if [ "$(uname)" = "Darwin" ] && [ "$(stat -f%Su /dev/console 2>/dev/null)" = "$(id -un)" ] \
+     && [ "$(id -un)" != "root" ]; then
     HEADLESS_FLAG=""
   fi
   if [ "$(uname)" = "Darwin" ]; then
@@ -116,15 +118,18 @@ LANDING
   # 부른 부모(에이전트 턴 셸/데몬)의 프로세스 그룹에 남아, 부모 정리(타임아웃 킬, 서비스 재시작,
   # 프로세스 그룹 킬)에 브라우저가 같이 죽는다 — 2026-08-18 저녁 chromium 원인불명 사망 후 예방 조치.
   set -m
+  # nohup 대신 HUP 무시 + exec: 맥 nohup 은 콘솔(GUI 세션) 분리를 시도하는데, 시스템 LaunchDaemon 으로 도는
+  # 데몬(공유 맥 테넌트 등)에서는 분리할 콘솔이 없어 "nohup: can't detach from console" 로 크롬을 아예
+  # 실행하지 않았다 (2026-12-14 지원#255 — failed to start). 무시된 시그널은 exec 뒤에도 유지된다.
   # shellcheck disable=SC2086
-  nohup "$BIN" $HEADLESS_FLAG \
+  ( trap '' HUP; exec "$BIN" $HEADLESS_FLAG \
     --remote-debugging-port="$CDP_PORT" \
     --no-sandbox \
     --disable-dev-shm-usage \
     --disable-gpu \
     --window-size=1280,800 \
     --user-data-dir="$HOME/.pv-browser" \
-    "$START_URL" >/dev/null 2>&1 &
+    "$START_URL" ) >/dev/null 2>&1 &
   started="chromium"
 fi
 

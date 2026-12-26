@@ -13,8 +13,11 @@ HEARTBEAT 파일 + 최근 회차 결과)에서 「지금 처리할 일이 있나
   ③ HEARTBEAT 파일이 없거나 비어 있으면 정찰하지 않는다(기존 건너뛰기 규칙 그대로)
 
 config.json `heartbeat_scout` (전부 선택):
-  {"enabled": true, "model": "claude-sonnet-5-5", "effort": "medium", "max_turns": 10,
-   "timeout_sec": 300, "force_every": 4, "max_concurrent": 2, "transcript_keep_days": 7}
+  {"enabled": true, "model": "sonnet", "effort": "medium", "max_turns": 10,
+   "timeout_sec": 300, "force_every": 4, "max_concurrent": 2, "transcript_keep_days": 7,
+   "check_hint": true, "hint_min_quiet": 10, "hint_min_ratio": 0.4, "hint_every_hours": 24}
+헛깨움 안내(2026-12-16): 정찰이 깨운 본 세션이 「할 일 없음」으로 끝난 회차를 heartbeat-wakes.jsonl 에 세고, 많은 담당에게만
+하트비트 메시지 끝에 「매 회차 조회 · 기록을 `정찰 점검 명령` 으로 묶으라」를 붙인다(check_command_hint).
 기록: ~/.claude-daemon/heartbeat-scout.jsonl — 회차별 판정·이유·토큰. 주간 효과 점검(peter-voice scripts/session-hygiene-weekly.py)이 읽는다.
 정찰 세션 전사(.jsonl)는 다시 쓸 일이 없으므로 `transcript_keep_days` 뒤에 지운다(세션 폴더가 하루 수백 개씩 불어나는 것을 막는다).
 """
@@ -33,13 +36,15 @@ from daemon.globals import config, logger, CLAUDE_CMD, DAEMON_DIR, PROMPTS_DIR, 
 from daemon.limits import build_claude_env, seat_config_dir, account_cooldown_notice, resolve_account_name
 from daemon.supabase import get_project_dir, _fetch_project_settings, _fetch_recent_conversation, fetch_prompt_from_supabase
 from daemon.utils import _strip_ansi
+from daemon.models import resolve_claude
 
 LEDGER_PATH = DAEMON_DIR / "heartbeat-scout.jsonl"
+WAKES_PATH = DAEMON_DIR / "heartbeat-wakes.jsonl"
 _CLEANUP_STAMP = DAEMON_DIR / "heartbeat-scout.cleanup"
 
 DEFAULTS = {
     "enabled": True,
-    "model": "claude-sonnet-5-5",
+    "model": "sonnet",  # 종류 — 실제 버전은 웹의 표가 정한다(daemon/models.py). 정식 ID 를 적으면 그대로 쓴다
     "effort": "medium",
     "max_turns": 10,
     "timeout_sec": 300,
@@ -47,6 +52,10 @@ DEFAULTS = {
     "max_concurrent": 2,
     "transcript_keep_days": 7,
     "role_prompt_max_chars": 8000,
+    "check_hint": True,
+    "hint_min_quiet": 10,
+    "hint_min_ratio": 0.4,
+    "hint_every_hours": 24,
 }
 
 # 판정 줄: 마지막에 `SCOUT: {"work": true|false, "reason": "..."}` 한 줄
@@ -227,7 +236,7 @@ def run_scout(project: str, task: dict, hb_name: str, hb_text: str, forced: bool
         sys_file.write_text(sys_text, encoding="utf-8")
 
         cmd = [CLAUDE_CMD, "-p", "--output-format", "stream-json", "--verbose",
-               "--model", str(st["model"]), "--max-turns", str(int(st["max_turns"])),
+               "--model", resolve_claude(str(st["model"])), "--max-turns", str(int(st["max_turns"])),
                "--allowedTools", "Read,Glob,Grep,Bash",
                "--append-system-prompt-file", str(sys_file)]
         if st.get("effort"):
@@ -297,6 +306,105 @@ def run_scout(project: str, task: dict, hb_name: str, hb_text: str, forced: bool
                 f" in={u.get('input_tokens')} cw={u.get('cache_creation_input_tokens')} cr={u.get('cache_read_input_tokens')}"
                 f" out={u.get('output_tokens')} — {out['reason'][:120]}")
     return out
+
+
+# ─── 헛깨움 안내 (2026-12-16, evolution 이관 「성장 적용 2단」) ───
+# 12/09~15 실측(이 맥): 정찰이 「있음」으로 깨운 752회 중 397회(53%)를 본 세션이 「할 일 없음」으로 끝냈고, 이유의 92%가
+# 「매 회차 숫자 한 줄 기록」이나 「메일 · 결제 · 광고 조회」였다. 그 일을 스크립트 하나로 묶어 HEARTBEAT 에 `정찰 점검 명령` 절로
+# 적어 두면 정찰이 기록까지 끝내고 「없음」을 낸다(시험 9/9 · 실제 원문 3/3). 가이드 문장만으로는 HEARTBEAT 를 다시 쓸 때까지
+# 퍼지지 않으므로, 헛깨움이 실제로 많은 담당에게만 깨우는 메시지 끝에 붙인다(30KB 크기 안내와 같은 방식). 절이 생기면 멈춘다.
+CHECK_SECTION = "정찰 점검 명령"
+HINT_MARK = "(정찰 점검 명령 안내:"
+WAKE_MARK = "(정찰 결과:"
+_WAKE_DAYS = 7
+_wakes_lock = threading.Lock()
+# 웹 lib/heartbeat-quiet.ts 의 판정과 같은 규칙 — 첫 줄이 「할 일 없음」이거나, 뒤 문단이 「할 일 없음」만으로 시작
+_QUIET_LINE = re.compile(r"^할\s*일\s*없음(?!\s*(?:이|은|는)?\s*아[니닙님])")
+_QUIET_ALONE = re.compile(r"^할\s*일\s*없음(?:입니다)?[.!。]?$")
+_DECOR = re.compile(r"^[\s*_#>\-•✅✓]+")
+
+
+def is_quiet_reply(text: str) -> bool:
+    """본 세션의 하트비트 답이 「할 일 없음」 회차인가."""
+    def first(s: str) -> str:
+        return _DECOR.sub("", next((ln.strip() for ln in s.split("\n") if ln.strip()), ""))
+    text = text or ""
+    if _QUIET_LINE.match(first(text)):
+        return True
+    return any(_QUIET_ALONE.match(re.sub(r"[\s*_]+$", "", first(p))) for p in re.split(r"\n[ \t]*\n", text)[1:])
+
+
+def _append_wake(entry: dict):
+    try:
+        with _wakes_lock:
+            WAKES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with WAKES_PATH.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), **entry}, ensure_ascii=False) + "\n")
+            if WAKES_PATH.stat().st_size > 1024 * 1024:
+                lines = WAKES_PATH.read_text(encoding="utf-8").splitlines()[-5000:]
+                WAKES_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"[scout] wake record write failed: {e}")
+
+
+def note_wake_result(project: str, body: str, response: str):
+    """정찰이 깨운 하트비트 턴이 끝났다 — 「할 일 없음」이었는지 한 줄 남긴다(강제 회차 · 다른 메시지는 세지 않는다)."""
+    try:
+        if not (body or "").startswith("[heartbeat]") or WAKE_MARK not in body or not (response or "").strip():
+            return
+        _append_wake({"project": project, "quiet": is_quiet_reply(response)})
+    except Exception as e:  # 세는 일이 실패해도 턴은 이미 끝났다
+        logger.warning(f"[scout] {project} wake result skipped: {e}")
+
+
+def note_hint_sent(project: str, text: str):
+    """안내가 붙은 하트비트를 주입했다 — 다음 안내까지의 간격을 이 시각부터 센다."""
+    if HINT_MARK in (text or ""):
+        _append_wake({"project": project, "hint": True})
+
+
+def wake_stats(project: str, now: float | None = None) -> tuple[int, int, float | None]:
+    """최근 7일 (정찰이 깨운 수, 그중 「할 일 없음」 수, 마지막 안내 시각 epoch 또는 None)."""
+    now = now or time.time()
+    wakes = quiet = 0
+    last_hint = None
+    with _wakes_lock:   # 쓰는 쪽이 파일을 줄이는 순간에 반쪽을 읽지 않게
+        if not WAKES_PATH.exists():
+            return 0, 0, None
+        lines = WAKES_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in lines:
+        try:
+            e = json.loads(line)
+            if e.get("project") != project:
+                continue
+            ts = datetime.fromisoformat(e["ts"]).timestamp()
+        except Exception:
+            continue
+        if e.get("hint"):
+            last_hint = max(ts, last_hint or 0)
+        elif now - ts <= _WAKE_DAYS * 86400:
+            wakes += 1
+            quiet += 1 if e.get("quiet") else 0
+    return wakes, quiet, last_hint
+
+
+def check_command_hint(project: str, hb_name: str, hb_text: str | None, now: float | None = None) -> str:
+    """헛깨움이 많고 아직 `정찰 점검 명령` 절이 없는 담당에게만 붙이는 안내. 해당 없으면 빈 문자열."""
+    st = settings()
+    if not st.get("enabled") or not st.get("check_hint") or not hb_text or CHECK_SECTION in hb_text:
+        return ""
+    now = now or time.time()
+    wakes, quiet, last_hint = wake_stats(project, now)
+    if quiet < int(st["hint_min_quiet"]) or quiet < wakes * float(st["hint_min_ratio"]):
+        return ""
+    if last_hint and now - last_hint < float(st["hint_every_hours"]) * 3600:
+        return ""
+    return (f"\n\n{HINT_MARK} 최근 {_WAKE_DAYS}일 정찰이 이 담당을 깨운 {wakes}번 중 {quiet}번이 「할 일 없음」이었습니다. "
+            f"이번 회차 일을 먼저 끝낸 뒤, 매 회차 하는 조회·기록을 스크립트 하나로 묶고 {hb_name} 에 `## {CHECK_SECTION}` 절로 적으세요 — "
+            "「`python3 scripts/hb_check.py` — 첫 줄 `QUIET` 면 할 일 없음(기록까지 끝), `WORK: 무엇`·`ERROR` 면 있음」. "
+            "그러면 정찰이 대신 돌리고 `QUIET` 면 깨우지 않습니다. 스크립트는 조회와 기록만 하고 2분 안에 끝나야 하며, "
+            "`WORK` 로 낸 새 건은 「본 것」으로 적지 말고 본 세션이 처리한 뒤 적습니다. "
+            "묶을 수 없는 일이면 그 절에 이유 한 줄만 적어 두세요 — 이 안내가 멈춥니다.)")
 
 
 def maybe_cleanup_transcripts(now: float | None = None) -> int:

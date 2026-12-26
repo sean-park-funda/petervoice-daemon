@@ -24,6 +24,17 @@ launchd `com.petervoice.graphify-sync` 가 30분마다 `graphify-sync.sh` 를 �
 3. `graphify cluster-only` — 재클러스터
 4. `build-wiki-index.py` — 프로젝트별/글로벌 `wiki/index.md` 재생성 (매 턴 프롬프트에 주입되는 파일)
 
+## 다른 맥에 배치된 담당의 사본은 건너뛴다 (2026-12-12)
+`~/.claude-daemon/moves/<프로젝트>.json` 의 `phase` 가 `placed` 인 프로젝트(= `pv-project-move` 로 다른 기기에 배치한 담당)는
+`graphify update` 를 돌리지 않는다. 로그에 `skip (placed on another device — its mirror overwrites graphify-out): <이름>` 한 줄이 남는다.
+- 이유: 그 폴더는 5분마다 「기기 → 이 맥 rsync --delete」로 덮이는 사본이고 `graphify-out` 도 함께 덮인다. 여기서 만든 graph.json 은
+  다음 거울 회차에 기기 판으로 되돌아가므로 매 주기 다시 걸렸다(game-develop: 코드 1.1만 개 · 한 번 11분 · 하루 합 5.6시간, 결과는 버려짐).
+  고친 뒤 한 바퀴 15분 → 66초(12/12 05:28 실측 1회).
+- 잃는 것 없음: 전역 그래프는 문서 노드만 가져간다. 다만 **그 담당의 그래프는 기기 쪽 판이 정본**이라, 기기에서 갱신하지 않으면 낡은 채다
+  (game-develop 은 게임 맥 graph.json 이 11/21 판 — 게임 맥에 graphify 는 있고 동기화 장치는 없다).
+- 이 맥 사본의 `graphify-out` 에 쓰는 것은 무엇이든(문서 인덱싱 병합 포함) 다음 거울 회차에 사라진다.
+- 프로젝트를 되돌리면(`returned`) 저절로 다시 돈다. 판정을 못 하면(moves 폴더 없음 등) 전처럼 전부 돈다.
+
 ## 이 스크립트에서 나왔던 버그 — 전부 "조용히 일부만 하고 성공한 척"
 전수 조사 기록: `peter-voice/docs/reports/2026-09-06-external-integration-knowledge-audit.md`
 

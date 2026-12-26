@@ -7,6 +7,7 @@ import json
 import time
 import base64
 import hashlib
+import math
 from datetime import datetime, timezone
 import select
 import subprocess
@@ -20,8 +21,8 @@ from daemon.globals import (
     config, sessions_lock, shutdown_event, logger,
 )
 from daemon.limits import (
-    build_claude_env, detect_cap_hit, record_cap_hit, cap_notice,
-    detect_usage_limit, usage_limit_notice,
+    build_claude_env, add_sbin_path, detect_cap_hit, record_cap_hit, cap_notice,
+    detect_usage_limit, usage_limit_notice, is_plan_ended_error,
     start_account_cooldown, clear_account_cooldown, account_cooldown_notice,
     seat_config_dir, active_seat, run_seat_limit_hook,
     account_policy, account_mismatch_warning, resolve_account_name,
@@ -42,13 +43,16 @@ from daemon.supabase import (
 from daemon.sessions import (
     get_session_id, update_session, update_session_by_key,
     reset_session, session_key,
-    save_session_context, _save_session_summary, _build_session_context_prompt,
+    save_session_context, _save_session_summary, _build_session_context_prompt, save_lost_session_memo,
+    save_codex_fresh_memo,
     get_codex_session_id, get_codex_session_ctx, update_codex_session, reset_codex_session,
     get_codex_session_seat,
     get_gemini_session_id, update_gemini_session, reset_gemini_session,
 )
 from daemon.tasks import get_current_task, get_task_description
 from daemon.advisor import get_advisor, clear_advisor, stderr_blames_advisor
+import model_families  # scripts/ 바로 아래 — 종류 이름 → 실제 버전 (2026-12-25)
+from daemon.models import resolve_claude, resolve_codex
 from daemon import codex_seats
 from daemon import live_turns
 from daemon.dispatch import is_automatic
@@ -96,18 +100,20 @@ def _text_signals_auth_expired(text: str) -> bool:
 # "Switch to another model" 은 에러 메시지 자체가 말하는 처방이다. 모델별 주간 쿼터는 서로
 # 독립이라 한 단계만 내려가도 대개 살아난다. sonnet 은 더 내리지 않는다 — 거기서 막혔다면
 # 계정 전체가 소진된 것에 가깝고, haiku 로 내려서 나오는 결과는 자율 루프에 오히려 해롭다.
+# 내려갈 곳은 종류로 적는다 — 버전은 웹의 표가 정한다(예전엔 Opus 5 · Sonnet 5 가 박혀 있어 한도 때 옛 버전으로 내려갔다).
 _MODEL_FALLBACK = (
-    ("fable", "claude-opus-5"),
-    ("opus", "claude-sonnet-5"),
+    ("fable", "opus"),
+    ("opus", "sonnet"),
 )
 
 
 def _fallback_model(current: str) -> str | None:
-    explicit = config.get("limit_fallback_model")
+    explicit = resolve_claude(config.get("limit_fallback_model"), default=False)
     if explicit and explicit != current:
         return explicit
     low = (current or "").lower()
-    for needle, target in _MODEL_FALLBACK:
+    for needle, family in _MODEL_FALLBACK:
+        target = resolve_claude(family)
         if needle in low and target != current:
             return target
     return None
@@ -206,6 +212,15 @@ def _load_wiki_index(project: str) -> str:
         return ""
 
 
+def _new_session_memo(project: str) -> str:
+    """새 세션의 시스템 프롬프트 끝에 붙일 인계 메모(「이전 세션 컨텍스트」). 없으면 ''.
+    붙이는 곳은 둘이고 한 세션에 한 번이다 — 루트 프로젝트는 build_project_prompt, 브랜치는 _run_claude 의 브랜치 길."""
+    memo = _build_session_context_prompt(project)
+    if memo:
+        logger.info(f"Injecting session context for {project} ({len(memo)} chars)")
+    return memo
+
+
 def build_project_prompt(project: str) -> str:
     """Build the full system prompt for a project (extracted for team reuse)."""
     current_task = get_current_task(project)
@@ -245,9 +260,11 @@ def build_project_prompt(project: str) -> str:
         prompt_file = get_prompt_file(project)
     prompt_content = prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.exists() else ""
 
+    # 인계 메모(이전 세션 컨텍스트)는 새 세션의 시스템 프롬프트에 여기서 한 번만 붙인다.
+    # _run_claude 가 같은 조건으로 한 번 더 붙여 메모가 두 번 들어갔었다(2026-05-14 6e3eafc ~ 2026-12-02).
     session_context = ""
     if not get_session_id(project) and not is_demo:
-        session_context = _build_session_context_prompt(project)
+        session_context = _new_session_memo(project)
 
     wiki_index = _load_wiki_index(project)
 
@@ -258,18 +275,21 @@ def build_project_prompt(project: str) -> str:
     return apply_roster_placeholder(combined)
 
 
-def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api_key: str, stream_to_chat: bool) -> bool:
-    """계정(세션·주간) 한도에 걸렸을 때 자동 교체 훅을 돌린다. 다른 자리로 옮겨졌으면 True → 호출부가 같은 턴을 재시도.
+def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api_key: str, stream_to_chat: bool,
+                           plan_ended: bool = False) -> bool:
+    """계정(세션·주간) 한도에 걸렸거나 그 계정의 구독이 끝났을 때(plan_ended) 자동 교체 훅을 돌린다.
+    다른 자리로 옮겨졌으면 True → 호출부가 같은 턴을 재시도.
     한 턴에서 한 번만(재시도한 턴이 또 걸리면 쿨다운 경로). 훅이 없는 머신(고객 전부)은 항상 False."""
     if limit_retry or not seat:
         return False
-    new_seat = run_seat_limit_hook(seat)
+    new_seat = run_seat_limit_hook(seat, plan_ended=plan_ended)
     if not new_seat:
         return False
-    logger.warning(f"[seat] {project}: 자리 {seat} 한도 → {new_seat} 로 옮겨 같은 턴 재시도")
+    why = "구독 끝남" if plan_ended else "한도"
+    logger.warning(f"[seat] {project}: 자리 {seat} {why} → {new_seat} 로 옮겨 같은 턴 재시도")
     if stream_to_chat:
         api_request(api_key, "POST", "/api/bot/reply", {
-            "text": f"(클로드 계정 한도 — 자리 {seat} → {new_seat} 로 자동 교체해 다시 시도합니다)",
+            "text": f"(클로드 계정 {why} — 자리 {seat} → {new_seat} 로 자동 교체해 다시 시도합니다)",
             "project": project, "is_final": False,
         })
     return True
@@ -291,7 +311,7 @@ def run_claude(prompt: str, project: str, *args, live_out: list | None = None, l
         return _run_claude(prompt, project, *args, **kwargs)   # 재시도(재귀) — 정리는 맨 바깥 호출이 한다
     prev_ctx = ctx
     ctx = _live_tl.ctx = {"project": project, "stream": live_out is not None, "live": None, "read": [],
-                          "base_auto": bool(live_base_auto)}
+                          "cancelled": [], "base_auto": bool(live_base_auto)}
     try:
         return _run_claude(prompt, project, *args, **kwargs)
     finally:
@@ -301,6 +321,7 @@ def run_claude(prompt: str, project: str, *args, live_out: list | None = None, l
             unread = last.abort()
             live_turns.unregister(project, last)
             ctx["read"] += [e for e in last.injected() if e["read"]]
+            ctx["cancelled"] += last.cancelled()
             if unread and last.proc.poll() is None:
                 # 입력을 닫아도 CLI 가 줄 선 메시지를 이어 돌 수 있다 — 그 메시지는 평소 대기열로 돌려보내므로 두 번 돌지 않게 끝낸다
                 logger.warning(f"[live] {project}: process still alive with {len(unread)} unread mid-turn message(s) — terminating")
@@ -309,7 +330,8 @@ def run_claude(prompt: str, project: str, *args, live_out: list | None = None, l
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
             if live_out is not None:
-                live_out[:] = ctx["read"] + unread
+                # 유저가 지워 거둔 통(cancelled)도 돌려준다 — 같이 탔던 자동 메시지를 호출자가 대기열로 되돌린다
+                live_out[:] = ctx["read"] + unread + ctx["cancelled"]
 
 
 def _run_claude(
@@ -381,12 +403,13 @@ def _run_claude(
         cmd.append("--chrome")
 
     branch_model = branch_data.get("model") if is_branch and branch_data else None
-    # 기본 모델은 Opus 5.5 (2026-09-26 Sean 결정, 전엔 Opus 5). 브랜치/프로젝트/config에 지정이 없으면 opus-5-5로 폴백.
-    # 웹 lib/modelCatalog.ts 의 DEFAULT_CLAUDE_MODEL 과 같은 값으로 유지할 것 (라벨 표시가 이 값을 따른다).
-    model = model_override or branch_model or proj_settings.get("model") or config.get("claude_model") or "claude-opus-5-5"
-    # 엔진=claude인데 Codex(gpt-*) 모델 코드가 남아있으면 무시하고 Claude 기본값 사용.
-    if model.startswith("gpt-"):
-        model = config.get("claude_model") or "claude-sonnet-5"
+    # 모델: 브랜치 > 프로젝트 > 기기 config > 기본 종류(opus). model 칸에는 종류 이름(opus · fable · sonnet · haiku)이 들어 있고
+    # 실제 버전은 웹의 표가 정한다 — 「종류만 고르고 그 안에서는 항상 최신」(2026-12-25 Sean · scripts/model_families.py).
+    # 정식 ID 가 들어 있으면 그대로 넘긴다. 엔진=claude 인데 Codex 값(gpt-* · astra 등)이 남아 있으면 무시한다.
+    _model_raw = model_override or branch_model or proj_settings.get("model")
+    if model_families.is_codex_code(_model_raw):
+        _model_raw = None
+    model = resolve_claude(_model_raw or config.get("claude_model"))
     if model:
         cmd.extend(["--model", model])
     # effort: 브랜치 > 프로젝트 > 전역 config 순 (모델과 동일 우선순위)
@@ -413,6 +436,13 @@ def _run_claude(
         if not sid:
             context_block = build_branch_context(branch_data)
             prompt = f"{context_block}\n\n---\n\n{prompt}"
+            # 리셋 뒤 새 세션이면 저장된 인계 메모를 루트 프로젝트와 같은 자리(시스템 프롬프트 끝)에 붙인다.
+            # 브랜치 길에는 이 주입이 처음부터 없어(2026-05-09 ~ 12-04) 자동 리셋이 저장한 메모를 읽는 곳이 없었다
+            # (카드 1111 — 8일 실측 저장 397 · 주입 0). 본 세션만: 팀 세션 키의 세션은 이 메모의 주인이 아니다.
+            if session_key_override is None:
+                _memo = _new_session_memo(project)
+                if _memo:
+                    combined = f"{combined}\n\n{_memo}" if combined else _memo
     elif is_kanban and kanban_card:
         # 칸반 카드: 시스템 프롬프트(규칙) + 새 세션이면 카드 정보를 첫 메시지에 prepend
         from daemon.kanban import build_kanban_card_context
@@ -422,12 +452,8 @@ def _run_claude(
             card_context = build_kanban_card_context(kanban_card)
             prompt = f"{card_context}\n\n---\n\n{prompt}"
     else:
+        # 새 세션의 인계 메모는 build_project_prompt 가 붙인다 — 여기서 다시 붙이지 않는다(두 번 들어간다).
         combined = build_project_prompt(project)
-        if not sid and not project.startswith("demo_"):
-            sc = _build_session_context_prompt(project)
-            if sc:
-                logger.info(f"Injecting session context for {project} ({len(sc)} chars)")
-                combined = combined + "\n\n" + sc if combined else sc
 
     # Workspace rule: pin the agent to its working directory (single source of truth).
     # Covers all paths (project / branch / kanban / team) since project_dir is already resolved.
@@ -528,7 +554,8 @@ def _run_claude(
         # browser-handoff 등 스킬이 API 회신을 정확한 대화로 받기 위해 사용.
         # basename $PWD 방식은 브랜치·공유 디렉토리에서 틀린다 (2026-07-30 실측)
         claude_env["PV_PROJECT"] = project
-        # 실행 파일이 잠깐 없으면(업데이터의 npm 교체 공백) 바로 죽지 않고 기다렸다 다시 시도한다 (2026-11-16, utils 참조)
+        # 실행 파일이 잠깐 없거나 못 돌면(업데이터의 npm 교체 공백 · 덜 깔린 글자 파일) 바로 죽지 않고 기다렸다 다시 시도한다
+        # (2026-11-16, utils 참조). 실패할 때마다 업데이터를 깨워 복구를 당긴다 (2026-12-05).
         proc = popen_retry_missing_binary(
             lambda c: subprocess.Popen(
                 c,
@@ -546,6 +573,7 @@ def _run_claude(
             # 업데이터가 CLI 를 설치·복구하는 중이면 설치가 끝날 때까지 더 기다린다 — 고객 맥에서 3~5분 (2026-11-17)
             extend_while=lambda: getattr(g, "cli_install_inflight", False),
             max_sec=int(config.get("cli_install_timeout_sec", 900) or 900) + 60,
+            on_broken=g.cli_check_kick.set,
         )
 
         # ── 실행 중 전달 창구 (스트리밍 입력일 때만) ──
@@ -557,6 +585,7 @@ def _run_claude(
             if _prev_live is not None:
                 _carry = _prev_live.abort()
                 _live_ctx["read"] += [e for e in _prev_live.injected() if e["read"]]
+                _live_ctx["cancelled"] += _prev_live.cancelled()
                 live_turns.unregister(project, _prev_live)
             _live = live_turns.LiveTurn(project, proc, logger)
             _live.base_auto = bool(_live_ctx.get("base_auto"))
@@ -608,10 +637,14 @@ def _run_claude(
                 uid = resolve_user_id()
                 if not uid:
                     continue
+                # 실행 중에 넣었고 아직 안 읽힌 사람 메시지가 있으면 「유저가 그 글을 지웠는가」를 같은 조회에 얹어 묻는다
+                _watch = _live.waiting_human_ids() if (_live is not None and live_turns.cancel_supported()) else []
                 try:
-                    sr = get_stop_request(uid)
+                    sr = get_stop_request(uid, midturn_ids=_watch)
                 except Exception:
                     continue
+                if _watch and sr.get("cancel_ids"):
+                    live_turns.withdraw(_live, sr["cancel_ids"], project, logger)
                 if sr.get("requested") and (not sr.get("project") or sr.get("project") == project):
                     stop_event.set()
         threading.Thread(target=_stop_poller, daemon=True).start()
@@ -644,6 +677,9 @@ def _run_claude(
         last_stream_time = time.time()
         last_activity_time = time.time()
         process_start_time = time.time()
+        # 시간 제한의 기준 시각. 실행 중에 넣은 사람 글을 에이전트가 읽으면 그 순간으로 다시 잡는다 — 예전에는 그 글이 다음 턴이 되어
+        # 제한을 처음부터 받았다. 다시 안 잡으면 제한 28분째에 받은 지시가 2분 만에 잘린다(고객 설치의 기본 제한은 15 · 30분).
+        _timeout_base = process_start_time
         last_tool_time = 0.0
         stdout_timeout = config.get("claude_stdout_timeout_sec", 600)
         hard_timeout = config.get("claude_hard_timeout_sec", 900)
@@ -709,7 +745,7 @@ def _run_claude(
                     pass
                 break
 
-            elapsed = time.time() - process_start_time
+            elapsed = time.time() - _timeout_base
             effective_hard_timeout = hard_timeout_with_tools if last_tool_time > 0 else hard_timeout
             if elapsed > effective_hard_timeout:
                 label = "with-tools" if last_tool_time > 0 else "no-tools"
@@ -791,6 +827,18 @@ def _run_claude(
                     logger.info(f"[live] {project}: mid-turn message read after {time.time() - _read['at']:.1f}s "
                                 f"({','.join('#' + str(i) for i in live_turns.entry_ids(_read))})")
                     live_turns.post_state(_rids, "read", project)
+                    if not _read.get("auto_only"):
+                        # 사람 글 — 새 턴이었다면 받았을 시간을 준다(자동 메시지는 그대로). 앞에서 도구를 썼으면
+                        # last_tool_time 이 남아 도구 있는 쪽 제한(더 긴 쪽)을 받는다 — 잘리는 쪽이 아니라 그대로 둔다
+                        _timeout_base = time.time()
+                continue
+
+            if _live is not None and etype == "control_response":
+                # 제어 요청의 답. 우리가 답을 읽는 것은 「대기 중 메시지 거두기」(pv-cancel-N)뿐이다 — 중단의 답은 result 로 판정한다
+                if live_turns.on_control_response(_live, event, project, logger) and _await_queued_since and not _live.unread():
+                    # 턴은 이미 끝났고 유저가 지운 그 글만 기다리던 중이었다 — 더 읽을 것이 없으니 입력을 닫는다
+                    _await_queued_since = 0.0
+                    _live.try_finish()
                 continue
 
             if etype == "system" and "session_id" in event:
@@ -942,6 +990,26 @@ def _run_claude(
                     _err_lc = error_text.lower()
                     # 어떤 분기로 가든 원문을 남긴다. 분기 라벨만 남으면 오분류를 못 잡는다.
                     logger.warning(f"[{bot_name}] CLI error for {project}: {error_text[:300]}")
+                    # 이 맥의 CLI/계정이 그 모델을 못 쓴다(표의 새 버전을 옛 CLI 가 못 받거나, 박아 둔 옛 버전이 은퇴한 경우).
+                    # 그 ID 를 한동안 접어 두고 종류 이름(CLI 별칭)으로 한 번 더 띄운다 — 그 CLI 가 아는 최신으로 돈다.
+                    # 다시 띄운 턴의 model 은 종류 이름이라 이 가지로 또 들어오지 않는다.
+                    _fam = model_families.family_of(model)
+                    if (_fam in model_families.CLAUDE_FAMILIES and _fam != model
+                            and model_families.is_model_unavailable_error(error_text)):
+                        model_families.mark_unavailable(model)
+                        logger.warning(f"[{bot_name}] [models] {model} unavailable on this machine for {project} → retrying with alias {_fam}")
+                        if stream_to_chat:
+                            api_request(api_key, "POST", "/api/bot/reply", {
+                                "text": f"(이 기기의 Claude 가 {model} 을 받지 못해 {_fam} 으로 다시 시도합니다)",
+                                "project": project, "is_final": False,
+                            })
+                        _reap()
+                        _release_semaphore()
+                        # 맥락을 붙이기 전의 원문으로 다시 띄운다 — 새 세션 첫 턴이면 맥락이 두 번 붙지 않게
+                        return run_claude(_orig_prompt, project, _retry_count, 0,
+                            session_key_override=session_key_override, prompt_override=prompt_override,
+                            stream_to_chat=stream_to_chat, segments_out=segments_out,
+                            model_override=model_override, _limit_retry=_limit_retry)
                     # 529 판정은 '상태코드 모양'일 때만. 예전엔 `"529" in error_text` 라서
                     # 숫자에 529가 우연히 섞이기만 해도 과부하로 오판했다.
                     # (예: "prompt is too long: 195529 tokens" → 컨텍스트 초과인데 과부하로 처리되어
@@ -969,6 +1037,16 @@ def _run_claude(
                                 session_key_override=session_key_override, prompt_override=prompt_override, stream_to_chat=stream_to_chat,
                                 segments_out=segments_out)
                         return ("(Anthropic 서버 과부하 - 잠시 후 다시 시도해주세요)", new_session_id, tool_lines, False)
+                    # 이 계정의 구독이 끝났다 — 옮길 자리가 있으면 옮겨 같은 턴을 다시 돌린다.
+                    # 옮길 곳이 없으면(자리 · 훅이 없는 고객 맥 포함) 지금처럼 CLI 원문(결제 안내)이 답으로 나간다.
+                    if is_plan_ended_error(error_text) and _switch_seat_and_retry(
+                            _seat, _limit_retry, project, api_key, stream_to_chat, plan_ended=True):
+                        _reap()
+                        _release_semaphore()
+                        return run_claude(prompt, project, _retry_count, 0,
+                            session_key_override=session_key_override, prompt_override=prompt_override,
+                            stream_to_chat=stream_to_chat, segments_out=segments_out,
+                            model_override=model_override, _limit_retry=_limit_retry + 1)
                     # 계정 사용 한도 — 세션 리셋도 재시도도 답이 아니다. 모델별이면 갈아타고,
                     # 세션창이면 리셋까지 전역으로 멈춘다. (2026-08-16~18 실사고, limits.py 주석 참조)
                     _limit = detect_usage_limit(error_text)
@@ -1069,6 +1147,14 @@ def _run_claude(
                                 segments_out=segments_out)
             if "no conversation found" in stderr_output.lower():
                 logger.warning(f"[{bot_name}] Invalid session for {project}, clearing and retrying")
+                # 기록 파일을 잃은 세션은 요약을 시킬 수 없다 — 최근 대화 발췌를 인계 메모로 남기고 넘어간다.
+                # 전에는 이 길만 저장이 없어 새 세션이 빈손으로 열렸다(2026-12-03~04 사주 이사 4건).
+                # 메모를 읽는 세션만: 팀 세션 키의 세션 · 칸반 카드 · 데모는 인계 메모를 받지 않는다(쓰면 본 세션 메모를 덮거나 헛쓰기).
+                if session_key_override is None and not is_kanban and not is_demo:
+                    try:
+                        save_lost_session_memo(project)
+                    except Exception as e:
+                        logger.error(f"[{bot_name}] Lost-session memo failed for {project}: {e}")
                 reset_session(project, key_override=_sid_key)
                 _release_semaphore()
                 if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
@@ -1076,6 +1162,13 @@ def _run_claude(
                 return run_claude(prompt, project, _retry_count + 1, 0,
                     session_key_override=session_key_override, prompt_override=prompt_override, stream_to_chat=stream_to_chat,
                                 segments_out=segments_out)
+            if is_plan_ended_error(stderr_output) and _switch_seat_and_retry(
+                    _seat, _limit_retry, project, api_key, stream_to_chat, plan_ended=True):
+                _release_semaphore()
+                return run_claude(prompt, project, _retry_count, 0,
+                    session_key_override=session_key_override, prompt_override=prompt_override,
+                    stream_to_chat=stream_to_chat, segments_out=segments_out,
+                    model_override=model_override, _limit_retry=_limit_retry + 1)
             # 한도 문구가 stderr 로만 새는 경우(스트림에 result 이벤트가 안 온 턴)도 같이 잡는다
             _limit = detect_usage_limit(stderr_output)
             if _limit:
@@ -1139,7 +1232,7 @@ def _run_claude(
         if new_session_id:
             # D7: save session by overridden key when team member
             _save_key = session_key_override or session_key(project)
-            update_session_by_key(_save_key, new_session_id, account=account_name)
+            update_session_by_key(_save_key, new_session_id, account=account_name, seat_dir=account_config_dir)
             # 브랜치 세션 ID를 DB에도 동기화
             if is_branch and new_session_id != sid and not session_key_override:
                 from daemon.branches import update_branch_session
@@ -1236,13 +1329,19 @@ def rewrite_for_voice(text: str) -> str:
 
 # Codex 모델별 지원 effort — 웹 lib/modelCatalog.ts 의 동일 표와 맞춘다.
 # (코덱스 CLI 가 서버에서 받아오는 ~/.codex/models_cache.json 기준)
-_CODEX_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"]
+# persistent(2026-12-18, GPT-6.3 Astra 부터): 「오래 걸리는 일을 계속 붙잡는」 단계. 순서의 맨 끝에 둬서, 이 단계가 없는 모델에서는
+# 한 단계씩 내려 ultra · max 로 돈다. 턴 길이는 강도와 무관하게 데몬 제한(출력 없는 시간 · 전체 시간)이 그대로 끊는다.
+_CODEX_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
 _CODEX_FULL = ["low", "medium", "high", "xhigh", "max", "ultra"]
+_CODEX_PERSISTENT = _CODEX_FULL + ["persistent"]
 _CODEX_NO_ULTRA = ["low", "medium", "high", "xhigh", "max"]
 _CODEX_BASIC = ["low", "medium", "high", "xhigh"]
 CODEX_MODEL_EFFORTS = {
+    "gpt-6.3-astra": _CODEX_PERSISTENT,   # 2026-12-18 웹 목록 등재분 — 서버 목록(models_cache.json)에 persistent 가 있는 첫 모델
     "gpt-6.2-astra": _CODEX_FULL,   # 2026-11-18 웹 목록 등재분 — effort 표는 GPT-6 Astra 와 같다고 둔다(웹과 같은 가정)
     "gpt-6.2-sol": _CODEX_FULL,
+    "gpt-6.1-terra": _CODEX_FULL,   # 2026-12-18 웹 목록 등재분
+    "gpt-6.1-sol": _CODEX_FULL,
     "gpt-6-astra": _CODEX_FULL,
     "gpt-6-sol": _CODEX_FULL,
     "gpt-6-luna": _CODEX_NO_ULTRA,
@@ -1258,6 +1357,66 @@ def _codex_home() -> str:
     return os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
 
 
+_CODEX_DAY_MIN = 1440
+
+
+def _finite_number(value) -> bool:
+    """유한한 수인가 — bool · nan · inf 는 아니다 (세션 기록은 남이 쓴 파일이라 값의 꼴을 믿지 않는다)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _codex_usage_windows(rl: dict) -> dict:
+    """rate_limits 의 한도 창(primary · secondary)을 배너의 두 칸(session · week)에 나눠 담는다.
+
+    primary/secondary 라는 자리는 창 길이를 보장하지 않는다. 2026-09 부터 Pro · Business 는 primary 가 7일 창
+    (window_minutes=10080) 하나뿐이고 secondary 가 없다. 무료는 30일 창(43200)이다. 자리로 가르면 7일 창이 「5시간」 칸에 들어간다
+    (2026-12-20 Sean 신고 — 20일인데 5시간 한도 리셋이 22일로 보임).
+    그래서 창 길이로 가른다: 하루 미만 → session 칸, 하루 이상 → week 칸. 두 창이 같은 쪽이면 뒤의 것을 남은 칸에 둔다.
+    길이를 모르는 창은 예전처럼 자리로 담되 길이 칸(*_window_min)을 비운다 — 화면은 길이 칸으로 이름을 붙이므로
+    「5시간」이라고 단정하지 않는다. 값을 버리지는 않는다: 좌석 고르기(codex_seats)가 이 사용률로 기준을 본다.
+    """
+    slots: dict = {"session": None, "week": None}
+    for pos, by_position in (("primary", "session"), ("secondary", "week")):
+        window = rl.get(pos)
+        if not isinstance(window, dict):
+            continue
+        pct = window.get("used_percent")
+        if not _finite_number(pct):
+            continue  # 사용률이 없는 창은 보여 줄 것이 없다 — 칸을 차지하지 않게 한다
+        minutes = window.get("window_minutes")
+        if not _finite_number(minutes) or minutes <= 0:
+            minutes = None
+        want = by_position if minutes is None else ("session" if minutes < _CODEX_DAY_MIN else "week")
+        other = "week" if want == "session" else "session"
+        slot = want if slots[want] is None else (other if slots[other] is None else None)
+        if slot is None:
+            continue
+        resets = window.get("resets_at")
+        reset_iso = None
+        if _finite_number(resets):
+            try:
+                reset_iso = datetime.fromtimestamp(resets, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                reset_iso = None  # 달력 밖의 시각 — 사용률만 남긴다
+        slots[slot] = (round(pct), reset_iso, int(minutes) if minutes is not None else None)
+    out = {}
+    for name in ("session", "week"):
+        pct, reset_iso, minutes = slots[name] or (None, None, None)
+        out[f"{name}_pct"] = pct
+        out[f"{name}_reset"] = reset_iso
+        out[f"{name}_window_min"] = minutes
+    return out
+
+
+def _codex_window_name(minutes) -> str:
+    """로그용 창 이름 — 300 → 5h, 10080 → 7d, 길이를 모르면 ?."""
+    if not _finite_number(minutes) or minutes <= 0:
+        return "?"
+    if minutes < _CODEX_DAY_MIN:
+        return f"{minutes / 60:g}h"
+    return f"{minutes / _CODEX_DAY_MIN:g}d"
+
+
 def _read_codex_usage(session_id: str | None, home: str | None = None) -> tuple[dict | None, dict | None]:
     """코덱스 세션 기록(rollout)에서 한도·토큰 사용량을 읽어 (limits, tokens) 반환.
 
@@ -1267,6 +1426,7 @@ def _read_codex_usage(session_id: str | None, home: str | None = None) -> tuple[
 
     한도에 막혀 턴이 실패한 경우 primary/secondary 가 null 이고
     rate_limit_reached_type 만 채워져 오므로, 그 값을 blocked_reason 으로 넘긴다.
+    창을 두 칸에 나눠 담는 규칙은 _codex_usage_windows (자리가 아니라 창 길이로 가른다).
     """
     if not session_id:
         return None, None
@@ -1286,27 +1446,13 @@ def _read_codex_usage(session_id: str | None, home: str | None = None) -> tuple[
         payload = json.loads(last).get("payload", {})
         rl = payload.get("rate_limits") or {}
         info = payload.get("info") or {}
+        windows = _codex_usage_windows(rl)
     except Exception as e:
         logger.warning(f"[codex] usage read failed: {e}")
         return None, None
 
-    def _pct(window):
-        if not isinstance(window, dict):
-            return None, None
-        pct = window.get("used_percent")
-        resets = window.get("resets_at")
-        reset_iso = None
-        if isinstance(resets, (int, float)):
-            reset_iso = datetime.fromtimestamp(resets, tz=timezone.utc).isoformat()
-        return (round(pct) if isinstance(pct, (int, float)) else None), reset_iso
-
-    session_pct, session_reset = _pct(rl.get("primary"))
-    week_pct, week_reset = _pct(rl.get("secondary"))
     limits = {
-        "session_pct": session_pct,
-        "week_pct": week_pct,
-        "session_reset": session_reset,
-        "week_reset": week_reset,
+        **windows,
         "plan_type": rl.get("plan_type"),
         "blocked_reason": rl.get("rate_limit_reached_type"),
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -1342,8 +1488,12 @@ def _report_codex_usage(api_key: str, project: str, model: str | None, session_i
         except Exception as e:
             logger.warning(f"[codex] token report failed: {e}")
     if limits:
+        shown = [
+            f"{_codex_window_name(limits.get(f'{name}_window_min'))}={limits[f'{name}_pct']}%"
+            for name in ("session", "week") if limits.get(f"{name}_pct") is not None
+        ]
         logger.info(
-            f"[codex] usage{f' seat={seat}' if seat else ''}: 5h={limits.get('session_pct')}% week={limits.get('week_pct')}%"
+            f"[codex] usage{f' seat={seat}' if seat else ''}: " + (" ".join(shown) or "unavailable")
             + (f" BLOCKED={limits['blocked_reason']}" if limits.get("blocked_reason") else "")
         )
 
@@ -1492,6 +1642,15 @@ def _codex_ctx_payload(instructions: str, prompt: str, mode: str) -> str:
     return f"{head}\n{_CODEX_CTX_OPEN}\n{instructions}\n{_CODEX_CTX_CLOSE}\n\n{prompt}"
 
 
+def _codex_session_lost(stderr: str) -> bool:
+    """코덱스가 이어받을 세션을 못 찾았거나 세션을 못 열었는가 — 그러면 세션을 비우고 새 세션으로 다시 돈다.
+
+    0.180 은 세션 기록 파일이 없으면 `thread/resume failed: no rollout found for thread id …` 라고 한다. 이 문구에는
+    「session」도 「not found」도 없어서 2026-12-25 까지는 오류를 그대로 돌려줬고, 그 담당은 /reset 전까지 매 턴 실패했다."""
+    low = (stderr or "").lower()
+    return "session" in low or "not found" in low or "no rollout found" in low or "thread/resume" in low
+
+
 def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, str | None, list[str], bool]:
     """Run Codex CLI and return (response_text, session_id, tool_lines)."""
     api_key = config["api_key"]
@@ -1534,6 +1693,11 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
     # 코덱스 세션 기록은 그 턴이 돈 폴더 안에 있다 — 폴더가 달라지면 재개할 수 없으니 새 세션으로 시작한다
     # (아래에서 sid 가 없으면 대화 맥락을 다시 넣는다).
     if sid and not codex_seats.same_home(codex_seats.home_of(_session_seat) or _codex_home(), codex_home or _codex_home()):
+        # 서버에 남아 있는 메모는 한참 전 것일 수 있다 — 최근 대화 발췌를 메모로 남기고 넘어간다(2026-12-15 · 본 세션 키만)
+        try:
+            save_codex_fresh_memo(project, seat_change=True)
+        except Exception as e:
+            logger.error(f"Codex seat-change memo failed for {project}: {e}")
         reset_codex_session(project, reason=f"seat {_session_seat or 'default'} → {seat or 'default'}")
         sid = None
 
@@ -1548,6 +1712,11 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         if not sid:
             context_block = build_branch_context(branch_data)
             prompt = f"{context_block}\n\n---\n\n{prompt}"
+            # 새 세션이면 저장된 인계 메모를 지침 끝에 붙인다(claude 브랜치 길과 같은 자리). 코덱스 · 제미나이 브랜치 길에는
+            # 이 주입이 없어 엔진을 바꾼 브랜치 · /reset 한 브랜치가 빈손으로 열렸다(2026-12-15). 해시(ctx_stable)에는 넣지 않는다.
+            _memo = _new_session_memo(project)
+            if _memo:
+                combined = f"{combined}\n\n{_memo}" if combined else _memo
     elif is_kanban and kanban_card:
         from daemon.kanban import build_kanban_card_context
         combined = build_kanban_prompt(kanban_card)
@@ -1573,7 +1742,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         prompt_content = prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.exists() else ""
         session_context = ""
         if not sid:
-            session_context = _build_session_context_prompt(project)
+            session_context = _new_session_memo(project)
         ctx_stable = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, prompt_content] if p)
         combined = "\n\n".join(p for p in [ctx_stable, session_context] if p)
 
@@ -1594,15 +1763,17 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
     # Build command
     # Codex 모델 해석: model 컬럼 우선(통합 UI가 여기에 gpt-* 저장), codex_model은 하위호환 fallback.
     branch_model = branch_data.get("model") if is_branch and branch_data else None
-    model = (
-        branch_model
-        or proj_settings.get("model")
-        or proj_settings.get("codex_model")
-        or config.get("codex_default_model")
+    # model 칸의 종류 이름(astra · sol · terra · luna)은 웹의 표 + 이 좌석 계정의 서버 목록으로 실제 버전이 된다
+    # (요금제마다 열리는 모델이 달라 계정 목록을 같이 본다 — scripts/model_families.py). 빈칸이면 그 계정의 1순위.
+    # 정식 ID · 다른 공급자의 이름(`muse` 등)은 그대로 넘긴다. 엔진=codex 인데 Claude 값이 남아 있으면 빈칸으로 본다.
+    model, _model_how = resolve_codex(
+        branch_model or proj_settings.get("model") or proj_settings.get("codex_model"),
+        codex_home or _codex_home(),
     )
-    # 엔진=codex인데 Claude 모델 코드가 남아있으면(과거 설정 잔재) 무시하고 Codex 기본값 사용.
-    if model and (model.startswith("claude") or model in ("opus", "sonnet", "haiku")):
+    if not model and _model_how != "other-provider":   # 다른 공급자 좌석(로컬 모델 등)에는 OpenAI 이름을 넘기지 않는다 — 그 좌석 설정의 모델로 돈다
         model = config.get("codex_default_model")
+        if model and model_families.is_claude_code(model):
+            model = None
     use_model_flag = bool(model)
     # effort: 브랜치 > 프로젝트 > 전역 config 순 (run_claude 와 동일 우선순위).
     # Codex 는 --effort 플래그가 없어 `-c model_reasoning_effort=<값>` 으로 넘긴다.
@@ -1666,10 +1837,10 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
                 return (f"코덱스 좌석 {seat} 을(를) 지금 쓸 수 없어 이 턴을 돌리지 않았습니다 — {_seat_gone}.", None, [], False)
             return run_codex(_orig_prompt, project, _retry_count + 1)
-        codex_env = {
+        codex_env = add_sbin_path({
             **os.environ,
             "LANG": "en_US.UTF-8",
-        }
+        })
         if codex_home:
             codex_env["CODEX_HOME"] = codex_home
         # Inject OpenAI API key from daemon config if available
@@ -1843,8 +2014,13 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         if proc.returncode != 0 and not response_text:
             logger.error(f"[{bot_name}] Codex exited {proc.returncode}: {stderr_output[:500]}")
             # On session error, reset and retry
-            if "session" in stderr_output.lower() or "not found" in stderr_output.lower():
+            if _codex_session_lost(stderr_output):
                 logger.warning(f"[{bot_name}] Invalid codex session for {project}, resetting (retry {_retry_count + 1})")
+                # 이어받지 못하는 세션 — claude 의 세션 못 찾음 길처럼 최근 대화 발췌를 인계 메모로 남기고 넘어간다(2026-12-15)
+                try:
+                    save_codex_fresh_memo(project)
+                except Exception as e:
+                    logger.error(f"[{bot_name}] Lost-session memo failed for {project}: {e}")
                 reset_codex_session(project)
                 _release_semaphore()
                 if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:
@@ -1883,8 +2059,12 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         logger.error(f"[{bot_name}] Codex error: {e}")
         return (f"(Codex 실행 오류: {e})", sid, [], False)
     finally:
-        # 성공·실패 어느 쪽으로 끝나든 한도를 갱신한다.
-        _report_codex_usage(api_key, project, model, new_session_id, home=codex_home, seat=seat)
+        # 성공·실패 어느 쪽으로 끝나든 한도를 갱신한다. 한도 보고는 부가 기능이다 — 여기서 예외가 나가면
+        # 턴의 답이 예외로 바뀌고 아래 칸 반납이 건너뛰어진다(2026-12-20 리뷰).
+        try:
+            _report_codex_usage(api_key, project, model, new_session_id, home=codex_home, seat=seat)
+        except Exception as e:
+            logger.warning(f"[codex] usage report raised: {e}")
         try:
             _release_semaphore()
         except ValueError:
@@ -1970,6 +2150,9 @@ def _engine_prompts(project: str, ctx: dict, sid: str | None, prompt: str) -> tu
         combined = build_branch_prompt(ctx["branch_data"])
         if not sid:
             prompt = f"{build_branch_context(ctx['branch_data'])}\n\n---\n\n{prompt}"
+            _memo = _new_session_memo(project)   # 새 세션이면 저장된 인계 메모(2026-12-15 — 코덱스 브랜치 길과 같다)
+            if _memo:
+                combined = f"{combined}\n\n{_memo}" if combined else _memo
         return combined, prompt
     if ctx["is_kanban"] and ctx["kanban_card"]:
         from daemon.kanban import build_kanban_prompt, build_kanban_card_context
@@ -1992,7 +2175,7 @@ def _engine_prompts(project: str, ctx: dict, sid: str | None, prompt: str) -> tu
         common_prompt = common_prompt.replace("{동적으로 키 목록 삽입}", key_list)
     prompt_file = get_prompt_file(project)
     prompt_content = prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.exists() else ""
-    session_context = _build_session_context_prompt(project) if not sid else ""
+    session_context = _new_session_memo(project) if not sid else ""
     combined = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, prompt_content, session_context] if p)
     return combined, prompt
 
@@ -2052,6 +2235,7 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
             "GEMINI_CLI_TRUST_WORKSPACE": "true",   # 폴더 신뢰 프롬프트 없이 헤드리스 실행
             "NO_COLOR": "1",
         })
+        add_sbin_path(gemini_env)
 
         proc = subprocess.Popen(
             cmd,
@@ -2202,6 +2386,10 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
             # 세션 파일이 사라졌거나 폴더가 바뀌어 재개 실패 → 세션 리셋 후 1회 재시도 (exit 42 "Error resuming session", 10/14 실측)
             if sid and ("resuming session" in stderr_output.lower() or "invalid session" in stderr_output.lower()):
                 logger.warning(f"[{bot_name}] Invalid gemini session for {project}, resetting (retry {_retry_count + 1})")
+                try:
+                    save_codex_fresh_memo(project)   # 이어받지 못하는 세션 — 최근 대화 발췌를 인계 메모로(코덱스와 같은 함수)
+                except Exception as e:
+                    logger.error(f"[{bot_name}] Lost-session memo failed for {project}: {e}")
                 reset_gemini_session(project)
                 _release_semaphore()
                 if _retry_count >= MAX_CONTEXT_OVERFLOW_RETRIES:

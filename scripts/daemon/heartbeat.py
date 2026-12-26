@@ -239,6 +239,14 @@ class HeartbeatThread(threading.Thread):
         except Exception:
             return ""
 
+    def _check_command_hint(self, project: str, hb_name: str) -> str:
+        """정찰이 깨웠는데 「할 일 없음」으로 끝난 회차가 많은 담당에게 붙일 안내(scout.check_command_hint), 아니면 빈 문자열."""
+        try:
+            return scout.check_command_hint(project, hb_name, self._read_heartbeat_text(project, hb_name))
+        except Exception as e:
+            logger.warning(f"[scout] {project} check hint failed: {e}")
+            return ""
+
     @classmethod
     def _interval_min(cls, task: dict) -> int:
         """태스크 간격(분). 비정상 값은 30, 하한은 MIN_INTERVAL_MIN."""
@@ -326,7 +334,9 @@ class HeartbeatThread(threading.Thread):
             return
 
         hb_name = self._heartbeat_filename(project)
-        msg = self.HEARTBEAT_MSG.replace("HEARTBEAT.md", hb_name) + self._heartbeat_size_hint(project, hb_name)
+        # 덧붙임은 한 번에 하나 — 크기 안내가 붙는 담당은 먼저 줄이고, 그다음 회차에 정찰 점검 명령 안내를 받는다
+        msg = self.HEARTBEAT_MSG.replace("HEARTBEAT.md", hb_name) + (
+            self._heartbeat_size_hint(project, hb_name) or self._check_command_hint(project, hb_name))
 
         # ── 정찰 턴 (2026-10-31, Sean 승인) — 본 세션을 깨우기 전에 가벼운 새 세션이 「지금 할 일이 있나」를 판정 ──
         # 빈 회차가 턴의 44%였고 문맥 45만 세션은 「할 일 없음」 한 줄에 $5 였다. 본 세션은 손대지 않는다(지식 보존).
@@ -369,6 +379,7 @@ class HeartbeatThread(threading.Thread):
             return
 
         self._pending[project] = (msg_id, time.time())
+        scout.note_hint_sent(project, msg)
         next_run = self._next_run_from_schedule(task, interval)
         self._update_task(task["id"], {
             "next_run_at": next_run.isoformat(),
@@ -404,6 +415,7 @@ class HeartbeatThread(threading.Thread):
                 logger.warning(f"[heartbeat] {project} inject failed (after scout)")
                 return
             self._pending[project] = (msg_id, time.time())
+            scout.note_hint_sent(project, text)
             logger.info(f"[heartbeat] {project} woke up after scout (run #{run_no}, next in {interval}m)")
         except Exception as e:
             logger.error(f"[scout] {project} thread error: {e}")

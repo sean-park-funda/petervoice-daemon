@@ -1,5 +1,6 @@
 """Utility functions: JSON I/O, ANSI strip, text split, file download."""
 
+import errno
 import re
 import json
 import time
@@ -9,11 +10,18 @@ from pathlib import Path
 from daemon.globals import DOWNLOADS_DIR, logger
 
 
+# 실행 파일이 '교체되는 중이거나 덜 깔린' 상태에서 나는 오류 — 기다리면 풀릴 수 있다.
+#   ENOENT  없음(npm 이 옛 패키지를 치운 공백)
+#   ENOEXEC 있는데 실행 파일이 아님(npm 이 플랫폼 패키지를 받기 전·못 받은 채 남긴 500바이트 글자 파일, 2026-12-05)
+#   ETXTBSY 쓰는 중인 파일
+_SPAWN_RETRY_ERRNOS = frozenset({errno.ENOENT, errno.ENOEXEC, errno.ETXTBSY})
+
+
 def popen_retry_missing_binary(popen, cmd: list, *, resolve=None, retry_sec: float = 120.0,
                                interval: float = 3.0, log=None, should_stop=None,
                                sleep=time.sleep, clock=time.monotonic,
-                               extend_while=None, max_sec: float | None = None):
-    """Popen 인데 실행 파일이 잠깐 없을 때(FileNotFoundError) 기다렸다 다시 시도한다.
+                               extend_while=None, max_sec: float | None = None, on_broken=None):
+    """Popen 인데 실행 파일이 잠깐 없거나 못 돌 때(Errno 2 · 8 · 26) 기다렸다 다시 시도한다.
 
     배경(2026-11-16): 업데이터가 `npm install -g @anthropic-ai/claude-code@…` 를 돌리는 동안 npm 이 옛 패키지
     디렉터리를 치워 두므로 `/opt/homebrew/bin/claude` 심링크가 수십 초 끊긴다. 그 순간 시작한 턴은
@@ -23,6 +31,9 @@ def popen_retry_missing_binary(popen, cmd: list, *, resolve=None, retry_sec: flo
     cmd[0] 을 바꾼다(심링크가 다른 곳에 다시 생기는 경우). 기한이 지나면 마지막 예외를 그대로 올린다.
     extend_while() 이 True 인 동안(업데이터가 CLI 를 설치·복구하는 중, globals.cli_install_inflight)에는 기한을
     max_sec 까지 늘린다 — 고객 맥에서 설치가 3~5분 걸려 120초 재시도로는 모자랐다(2026-11-17).
+    on_broken() 은 실패할 때마다 불린다 — 업데이터를 깨워 복구를 당기는 데 쓴다(globals.cli_check_kick, 2026-12-05).
+    작업 폴더(cwd)가 없어서 나는 Errno 2 도 여기로 온다 — 그때는 깨워도 업데이터가 claude 가 멀쩡한 것만 확인하고 끝난다.
+    2026-12-05: Errno 8(Exec format error)도 같은 길로 — 그날 안형수 대표 맥에서 이 오류는 재시도 없이 바로 턴 실패가 됐다.
     """
     cmd = list(cmd)
     start = clock()
@@ -33,7 +44,14 @@ def popen_retry_missing_binary(popen, cmd: list, *, resolve=None, retry_sec: flo
     while True:
         try:
             return popen(cmd)
-        except FileNotFoundError as e:
+        except OSError as e:
+            if e.errno not in _SPAWN_RETRY_ERRNOS:
+                raise
+            if on_broken:
+                try:
+                    on_broken()
+                except Exception:
+                    pass
             now = clock()
             if now >= deadline and extend_while is not None and now < hard:
                 try:
@@ -43,13 +61,13 @@ def popen_retry_missing_binary(popen, cmd: list, *, resolve=None, retry_sec: flo
                 if busy:
                     deadline = min(hard, now + interval + 0.001)   # 설치가 도는 동안은 계속 기다린다
                     if not extended and log:
-                        log.warning(f"[spawn] {cmd[0]} still missing after {base:.0f}s — CLI install in progress, "
+                        log.warning(f"[spawn] {cmd[0]} still not runnable after {base:.0f}s — CLI install in progress, "
                                     f"waiting up to {hard - start:.0f}s")
                         extended = True
             if now >= deadline or (should_stop and should_stop()):
                 raise
             if not warned and log:
-                log.warning(f"[spawn] {cmd[0]} missing ({e}) — updater reinstalling? retrying up to {retry_sec:.0f}s")
+                log.warning(f"[spawn] {cmd[0]} missing or not runnable ({e}) — updater reinstalling? retrying up to {retry_sec:.0f}s")
                 warned = True
             if resolve:
                 try:

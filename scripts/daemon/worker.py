@@ -1,6 +1,7 @@
 """Worker thread: message polling and processing."""
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -32,6 +33,8 @@ from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DE
                              BOOT_GRACE_UPTIME_SEC_DEFAULT, body_text, is_automatic, is_live_auto, is_live_base,
                              merge_messages)
 from daemon import live_turns
+from daemon import engine_handoff
+from daemon import scout
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
 import external_notice  # scripts/ 바로 아래 (usage_api 와 같은 자리)
@@ -206,7 +209,15 @@ class Worker(threading.Thread):
             # 재마킹하지 않으면 매 폴마다 계속 반환되어 핫루프가 지속된다 (2026-07-06 비용 폭증 원인).
             mark_message_processed(msg_id)
             return
-        if _requeued and not is_automatic(msg):
+        # 실행 중인 턴에 넣었던 글이 자기 턴으로 돈다 — 못 읽혀 되돌아왔거나(_live_requeue), 재시작으로 디스크 기록에서
+        # 되살아났다(_live_injected). 서버에는 「대기 중」으로 남아 있으니 표시를 내리고, 그 사이 유저가 지웠으면 돌리지 않는다.
+        if (_requeued or msg.get("_live_injected")) and not is_automatic(msg):
+            if live_turns.cancel_requests([msg_id]):
+                # 「대기 중」일 때 유저가 지웠는데 CLI 에서 거두기 전에 턴이 끝난 글 — 자기 턴으로 돌리지 않는다
+                dequeue_message(msg_id)
+                live_turns.post_state([msg_id], "cancelled", project)   # 서버가 그 메시지를 지운다
+                logger.info(f"[{self.bot_name}] msg #{msg_id} was deleted by the user while it waited — not run ({project})")
+                return
             live_turns.post_state([msg_id], "read", project)   # 웹의 「대기 중」 표시를 내린다
         processed_ids.update(turn_ids)
         if len(processed_ids) > 1000:
@@ -514,6 +525,23 @@ class Worker(threading.Thread):
         _segments: list[str] = []
         _live_out: list[dict] = []   # 이 턴이 도는 동안 넣은 메시지들(daemon/live_turns.py) — read 가 False 면 못 읽힌 것
         external_notice.reset_dead_end()   # 이 스레드의 앞선 턴이 남긴 표시를 지운다
+
+        # 엔진 전환 인계(2026-12-15): 이 담당의 직전 턴과 엔진이 다르면 — 세션이 남은 엔진은 이어받고 떠나 있던 구간의 대화를
+        # 이번 메시지 앞에 붙이고, 세션이 없는 엔진은 인계 메모를 새로 저장해 새 세션으로 연다(daemon/engine_handoff.py).
+        _handoff = None
+        _turn_started = time.time()
+        if not (_is_team and process_team_message):
+            try:
+                _handoff = engine_handoff.prepare(
+                    project, _engine, engine_handoff.msg_epoch(msg),
+                    notify=lambda _t: self.reply(_t, reply_to=[msg_id], project=project, is_final=False))
+                if _handoff.get("block"):
+                    prompt_text = _handoff["block"] + prompt_text
+            except Exception as e:  # noqa: BLE001 — 인계 준비가 실패해도 턴은 돈다
+                logger.error(f"[{self.bot_name}] engine handoff prepare failed for {project}: {e}", exc_info=True)
+                _handoff = None
+            _turn_started = time.time()
+
         if _is_team and process_team_message:
             response, tool_lines = process_team_message(
                 prompt_text, project, self, msg_id, _branch_id,
@@ -531,8 +559,11 @@ class Worker(threading.Thread):
                                                               live_base_auto=is_live_base(msg) and not is_timeout_followup)
 
         # 실행 중에 넣은 메시지 정리 — 읽힌 것은 이 턴이 소비했다(답의 reply_to 에 넣고 디스크 큐에서 뺀다).
-        _live_read = [e for e in _live_out if e.get("read")]
-        _live_unread = [e for e in _live_out if not e.get("read")]
+        # 유저가 지워 CLI 대기열에서 거둔 통(cancelled)은 어느 쪽도 아니다 — 사람 글은 러너가 이미 정리했고(디스크 · 서버),
+        # 같이 탔던 자동 메시지만 아래에서 대기열로 되돌린다.
+        _live_cancelled = [e for e in _live_out if e.get("cancelled")]
+        _live_read = [e for e in _live_out if e.get("read") and not e.get("cancelled")]
+        _live_unread = [e for e in _live_out if not e.get("read") and not e.get("cancelled")]
         _live_read_ids = [i for e in _live_read for i in live_turns.entry_ids(e)]
         msg["_live_ids"] = [i for e in _live_out for i in live_turns.entry_ids(e)]   # _process_message_safe 가 _spawned_ids 에서 뺀다
         for _e in _live_out:
@@ -545,7 +576,19 @@ class Worker(threading.Thread):
         # (읽힌 것은 세션에 한 번 더 들어갈 수 있지만, 잃는 것보다 낫다).
         if response == SHUTDOWN_INTERRUPTED:
             logger.info(f"[{self.bot_name}] msg #{msg_id} interrupted by shutdown — left in queue for auto-resume")
+            if _handoff:
+                try:
+                    engine_handoff.abort(_handoff)   # 새 세션으로 열려고 비운 옛 세션을 되돌린다 — 재시작 뒤 다시 준비한다
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[{self.bot_name}] engine handoff abort failed for {project}: {e}")
             return
+
+        # 이 엔진이 이번 턴에 세션을 남기고 답까지 냈을 때만 「지금 엔진」으로 적는다(아니면 다음 턴이 인계를 다시 준비한다)
+        if _handoff:
+            try:
+                engine_handoff.commit(_handoff, _turn_started, ok=not engine_handoff.turn_failed(response, timed_out))
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[{self.bot_name}] engine handoff commit failed for {project}: {e}")
 
         for _lid in _live_read_ids:
             dequeue_message(_lid)
@@ -555,6 +598,10 @@ class Worker(threading.Thread):
         for _e in _live_unread:
             for _m in _e.get("msgs") or []:
                 logger.info(f"[{self.bot_name}] mid-turn msg #{_m.get('id')} was not read before the turn ended ({project}) — requeued as its own turn")
+                self._dispatcher.enqueue({**_m, "_live_requeue": True}, front=True)
+        for _e in _live_cancelled:
+            for _m in (_e.get("msgs") or [])[1:]:   # 맨 앞은 유저가 지운 사람 글이다 — 그 글에 같이 탔던 릴레이 · 알림은 잃지 않는다
+                logger.info(f"[{self.bot_name}] auto msg #{_m.get('id')} rode on a deleted waiting message ({project}) — requeued as its own turn")
                 self._dispatcher.enqueue({**_m, "_live_requeue": True}, front=True)
         if _live_read_ids:
             _extra = [i for i in _live_read_ids if i not in turn_ids]
@@ -605,6 +652,11 @@ class Worker(threading.Thread):
             cleanup_downloads(_ephemeral_paths)
 
         dequeue_message(msg_id)
+
+        # 정찰이 깨운 하트비트가 「할 일 없음」으로 끝났는지 센다 — 많은 담당에게만 「정찰 점검 명령」 안내를 붙인다(daemon/scout.py)
+        # 시간 초과 · 엔진 오류 · 고정 문구(로그인 만료 · 계정 한도)로 끝난 턴은 판정이 아니므로 빼고 센다
+        if not _dead_end and not engine_handoff.turn_failed(response, timed_out):
+            scout.note_wake_result(project, body_text(msg), response)
 
         logger.info(f"[{self.bot_name}] Replied msg #{msg_id}: {len(response)} chars, team={_is_team}")
 
@@ -715,7 +767,10 @@ class Worker(threading.Thread):
                 rider_text = merge_messages(riders)["text"] if len(riders) > 1 else (riders[0].get("text") or "").strip()
             # 디스크 큐에 먼저 적는다(재시작 복구용 · 턴이 끝나면 뺀다) — 넣은 직후 죽어도 기록이 남고,
             # 턴 끝의 빼기가 먼저 돌아 이미 소비된 메시지가 디스크에 되살아나는 일도 없다
-            for one in [msg] + riders:
+            # 사람 글의 기록에는 「실행 중인 턴에 넣었던 글」 표시를 남긴다 — 재시작으로 이 기록에서 되살아난 글은 서버에
+            # 「대기 중」으로 남아 있으므로, 자기 턴을 시작할 때 표시를 내리고 그 사이 유저가 지웠는지 본다(process_message)
+            enqueue_message({**msg, "_live_injected": True})
+            for one in riders:
                 enqueue_message(one)
             uid = live.inject(live_turns.mid_turn_text(body, rider_text), [msg] + riders, ephemeral=ephemeral)
         finally:
@@ -731,7 +786,7 @@ class Worker(threading.Thread):
         def _mark():   # 서버 표시는 창구(전 담당 공용 1칸)를 막지 않게 따로 — 재폴은 _spawned_ids 가 걸러 준다
             for i in ids:
                 mark_message_processed(i)
-            live_turns.post_state([msg_id], "queued", project)
+            live_turns.post_state([msg_id], "queued", project, cancellable=live_turns.cancel_supported())
         threading.Thread(target=_mark, daemon=True, name="live-mark").start()
         logger.info(f"[{self.bot_name}] msg #{msg_id}: delivered into the running turn of {project}"
                     + (f" (+{len(riders)} waiting auto: {','.join('#' + str(r.get('id')) for r in riders)})" if riders else "")

@@ -14,7 +14,7 @@
 |------|------|
 | **핸들** | 유저의 전역 주소. `@{username}` 형식. 내부 프로젝트 ID가 아니라 핸들로 주소를 지정한다. 디렉토리 비노출 — 핸들을 아는 사람만 신청 가능. |
 | **연결(친구)** | 두 유저(사람) 사이의 대칭 관계 1행. 상태: `pending` / `accepted` / `blocked`. 사람이 수락/거절/차단. |
-| **양방향 수신함** | 각 당사자가 **자기가 받을 프로젝트(inbox)와 스코프**를 독립적으로 정한다. 신청자(requester)와 수락자(addressee)가 각각. |
+| **양방향 수신함** | 각 당사자가 **자기가 받을 프로젝트(inbox)와 스코프**를 독립적으로 정한다. 신청자(requester)와 수락자(addressee)가 각각. 신청자는 **신청할 때 미리** 정할 수 있고(2026-12-17), 수락되는 순간 그대로 적용된다. |
 | **스코프** | 수신 프로젝트 **또는 수신 브랜치**(`branch:<내부 id>`, 2026-10-01), 자동실행(auto_execute), 첨부 허용, 하루 한도(rate_per_day). **받는 사람이 정한다.** |
 | **제안(proposal)** | 받는 쪽 `auto_execute=false`일 때, 메시지가 곧바로 실행되지 않고 "제안"으로 도착 → 사람이 승인해야 실행. |
 
@@ -86,14 +86,17 @@ GET  /api/connections
   각 항목에 내 방향(direction), 상대 핸들(peerHandle),
   내가 통제하는 "내 수신 스코프"(myInboxProject/myAutoExecute/...) 포함.
 
-POST /api/connections/request   { to_handle, note }
-  핸들로 친구 신청. 에러: 형식오류400 / 없는유저404 / 자기자신400 /
+POST /api/connections/request
+  { to_handle, note?, requester_inbox_project?, requester_auto_execute?, requester_allow_attachments?, requester_rate_per_day? }
+  핸들로 친구 신청. requester_* = 신청자 본인의 수신 설정 — 상대가 수락하는 순간 적용된다(2026-12-17).
+  안 보낸 칸은 기본값(수신함 없음 · 자동 실행 꺼짐 · 첨부 안 받음 · 하루 50). 켜고 끄는 값은 true/false 만 받는다.
+  에러: 형식오류·값오류400 / 없는유저·내 것이 아닌 수신함404 / 자기자신400 /
   이미존재409 / 차단됨403(일반화 메시지).
 
 POST /api/connections/:id/respond
   { action: 'accept'|'reject'|'block'|'scope', inbox_project?, auto_execute?, allow_attachments?, rate_per_day? }
   - accept/reject/block: 수신자(addressee)만. accept 시 수락자 수신 스코프 저장.
-  - scope: 호출자 본인의 "내 수신 스코프"만 수정 (신청자→requester_*, 수락자→기본 컬럼). 양쪽 다 가능.
+  - scope: 호출자 본인의 "내 수신 스코프"만 수정 (신청자→requester_*, 수락자→기본 컬럼). 양쪽 다 가능. 수락 대기 중에도 된다.
 
 DELETE /api/connections/:id
   연결 해제 / 보낸 신청 취소 / 차단 해제. 당사자 누구든.
@@ -167,11 +170,18 @@ POST /api/relay/external/respond   { message_id, action: 'approve'|'reject' }
 
 | 컴포넌트 | 위치 | 역할 |
 |----------|------|------|
-| `AgentConnectionsPanel` | 설정 페이지(`/settings`) 카드 섹션 | 받은신청/보낸신청/연결됨/차단 관리, 내 핸들 표시, 내 수신 스코프 칩, "수신 설정 필요" 안내 |
-| `SendRequestModal` | 패널 내 모달 | 핸들+메모로 신청, 검증/에러 처리 |
+| `AgentConnectionsPanel` | 설정 페이지(`/settings`) 카드 섹션 | 받은신청/보낸신청/연결됨/차단 관리, 내 핸들 표시, 내 수신 스코프 칩, "수신 설정 필요" 안내. 「수신 설정」 버튼은 「연결됨」과 **「보낸 신청」(수락 대기 중)** 줄에 있다 |
+| `SendRequestModal` | 패널 내 모달 | 핸들+메모로 신청 + **「내 수신 설정」**(수신 프로젝트·브랜치 · 자동 실행 · 첨부 · 하루 한도)을 신청할 때 미리 정함 |
 | `ScopeModal` | 수락/스코프 편집 모달 | 수신 프로젝트·브랜치·자동실행·첨부·하루한도 설정 (수락 시 / "내 수신 설정") |
+| `ReceivingOptions` | ScopeModal·SendRequestModal 공용 | 자동 실행(켜면 주의 문구) · 첨부 허용 · 하루 한도 칸. 기본값과 값 검사는 `lib/connection-scope.ts` (신청 API 와 공용) |
 | `InboxTargetSelect` | ScopeModal·SendRequestModal 공용 | 수신함 선택기 — 프로젝트(이름순) 그룹 아래 활성 브랜치(번호순), 8개 넘으면 검색칸. 값 규칙은 `lib/inbox-target.ts` (검증·표시 라벨도 여기) |
 | `MessageBubble`(확장) | 채팅 | `🌐 외부 · @핸들` violet 배지, 핸드오프 배지, **제안 승인/거절** 액션바, 승인됨/거절됨 상태 |
+
+### 연결하고도 첫 글이 「제안」으로만 오는 경우
+
+받는 쪽의 자동 실행이 꺼져 있는 것이다. 자동 실행은 **각자 자기 쪽**을 따로 켠다 — 수락한 사람이 켰어도 신청한 사람 쪽은 켜지지 않는다.
+신청한 사람은 신청 창에서 미리 켜거나, 「보낸 신청」 또는 「연결됨」 줄의 「수신 설정」에서 켠다. 기본값은 꺼짐이다(실례 12/16: 고객이 신청 → 수락까지 됐는데
+신청한 쪽은 꺼진 채라 첫 글이 「제안」으로 도착 → 신청 창에 설정 칸을 추가).
 
 ## 보안 / 남용 방지
 

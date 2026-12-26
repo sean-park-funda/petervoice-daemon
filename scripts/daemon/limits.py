@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -375,9 +376,11 @@ SEAT_HOOK_TIMEOUT = 120
 SEAT_HOOK_MIN_GAP = 120   # 같은 자리로 2분 안에 다시 부르지 않는다 (교체할 곳이 없을 때 턴마다 도는 것 방지)
 
 
-def run_seat_limit_hook(limited_seat: str | None) -> str | None:
+def run_seat_limit_hook(limited_seat: str | None, plan_ended: bool = False) -> str | None:
     """한도에 걸린 자리에서 자동 교체를 시도한다. 자리가 바뀌었으면 새 자리 이름, 아니면 None.
 
+    plan_ended — 한도가 아니라 그 계정의 구독이 끝났다(is_plan_ended_error). 훅에 --plan-ended 를 붙여
+    그 자리로 되돌아오지 않게 한다(한도와 달리 기다려도 풀리지 않는다).
     동시에 여러 턴이 한도에 걸려도 훅은 한 번만 돈다 — 나머지는 락에서 기다렸다가 바뀐 자리를 받아 간다.
     """
     _live_seat_settings()  # config.json 이 바뀌었으면 훅 설정도 다시 읽는다
@@ -392,9 +395,9 @@ def run_seat_limit_hook(limited_seat: str | None) -> str | None:
         if now - _seat_hook_last.get(limited_seat, 0.0) < SEAT_HOOK_MIN_GAP:
             return None
         _seat_hook_last[limited_seat] = now
-        logger.warning(f"[seat] 자리 {limited_seat} 한도 — 자동 교체 훅 실행")
+        logger.warning(f"[seat] 자리 {limited_seat} {'구독 끝남' if plan_ended else '한도'} — 자동 교체 훅 실행")
         try:
-            r = subprocess.run(shlex.split(hook) + ["--limited-seat", limited_seat],
+            r = subprocess.run(shlex.split(hook) + ["--limited-seat", limited_seat] + (["--plan-ended"] if plan_ended else []),
                                capture_output=True, text=True, timeout=SEAT_HOOK_TIMEOUT)
             tail = (r.stdout or "").strip().splitlines()[-1:] or (r.stderr or "").strip().splitlines()[-1:]
             logger.info(f"[seat] 훅 종료 rc={r.returncode} {tail[0][:200] if tail else ''}")
@@ -436,6 +439,24 @@ def cdp_port_for_daemon(config: dict, uid: int | None = None) -> int:
     return CDP_PORT_BASE + uid
 
 
+def add_sbin_path(env: dict) -> dict:
+    """macOS: env 의 PATH 끝에 /usr/sbin · /sbin 을 채운다(이미 있으면 그대로 · PATH 가 없거나 비어 있으면 손대지 않는다).
+
+    옛 설치 plist 는 데몬 PATH 가 `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` 넷뿐이라 에이전트의 도구 셸에서
+    md5 · sysctl · lsof · mount · ping · ifconfig 가 command not found 였다(Sean 맥 12-18~24 한 주 58번 — evolution D-20261225-1).
+    pv-device-install.sh 는 둘을 넣지만 옛 plist 로 깔린 맥과 공유 맥 테넌트(provision-macuser.sh)는 넷뿐이라 여기서 채운다.
+    ~/.zshenv 로는 안 된다 — 좌석 셸 스냅샷의 `export PATH=` 가 뒤에서 덮는다. 끝에 붙이므로 이미 잡히던 명령은 바뀌지 않는다.
+    도구 셸을 여는 에이전트 CLI 를 띄우는 env 는 모두 이 함수를 지난다: build_claude_env(claude 공용) · claude_runner 의 codex · gemini ·
+    summon(소환 전문가). 새 실행 지점을 만들면 여기를 지나게 한다(scripts/test_sbin_path.py 가 env 를 만드는 곳의 수를 센다).
+    인증 확인 · 사용량 조회 · 사이트 빌드처럼 도구 셸을 열지 않는 곳은 지나지 않는다. 되돌리려면 부르는 네 곳을 뺀다.
+    """
+    path = env.get("PATH")
+    if sys.platform == "darwin" and path:
+        parts = path.split(":")
+        env["PATH"] = ":".join(parts + [d for d in ("/usr/sbin", "/sbin") if d not in parts])
+    return env
+
+
 def build_claude_env(config: dict, account_config_dir: str | None = None) -> dict[str, str]:
     """claude CLI 를 띄울 때 쓰는 공용 env.
 
@@ -445,6 +466,7 @@ def build_claude_env(config: dict, account_config_dir: str | None = None) -> dic
     """
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
     env["LANG"] = "en_US.UTF-8"
+    add_sbin_path(env)
     env.update(limit_env(config))
     if account_config_dir is None:
         account_config_dir = seat_config_dir("default", config)
@@ -630,6 +652,18 @@ def detect_usage_limit(text: str) -> dict | None:
         kind = "model" if _MODEL_LABEL_RE.match(label) else "session"
         return {"kind": kind, "label": label, "resets": resets}
     return None
+
+
+# 구독이 끝났거나 결제가 밀린 계정 (CLI 2.1.358 문구 셋 — 개인 · 조직 · 요금제에 Claude Code 없음).
+# 한도도 인증 만료도 아니라 어느 분기에도 안 걸렸다: 2026-12-26 해지된 계정 자리에서 14:02~14:19 턴 4번이 이 문구로 끝났고
+# 자리는 그대로였다. 자리가 여럿인 맥은 다른 자리로 옮겨 같은 턴을 다시 돌리고, 없으면 원문 안내가 그대로 나간다(결제 링크 포함).
+_PLAN_ENDED_RE = re.compile(
+    r"can['’]t use your Claude subscription|Claude Code isn['’]t included in your plan", re.I)
+
+
+def is_plan_ended_error(text: str) -> bool:
+    """CLI 오류 원문이 「이 계정의 구독으로는 못 돈다」인가. 오류로 확정된 글(result is_error · stderr)에만 쓴다."""
+    return bool(text and _PLAN_ENDED_RE.search(text))
 
 
 def start_account_cooldown(reason: str, resets: str = "", account: str = "default",

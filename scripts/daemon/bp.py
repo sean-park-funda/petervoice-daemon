@@ -24,9 +24,10 @@ import threading
 from daemon.globals import config, logger, CLAUDE_CMD
 from daemon.limits import build_claude_env
 from daemon.api import api_request
+from daemon.models import resolve_claude
 
 # 전 유저 동일 모델 (유저별 채팅 모델 설정과 무관)
-BP_MODEL = "claude-sonnet-5"
+BP_MODEL = "sonnet"  # 종류 — 실제 버전은 웹의 표가 정한다(daemon/models.py)
 BP_TIMEOUT_SEC = 420  # 검사/적용 전체 제한
 
 _RUNNER_PROMPT = """당신은 PeterVoice BP Runner입니다. 유저가 웹 설정에서 직접 실행한 공식 검사 작업입니다.
@@ -155,7 +156,7 @@ def _run(worker, msg_id: int, project: str, mode: str, bp_ids: list[str]):
         CLAUDE_CMD, "-p",
         "--output-format", "json",
         "--dangerously-skip-permissions",
-        "--model", BP_MODEL,
+        "--model", resolve_claude(BP_MODEL),
         "--", prompt,
     ]
     claude_env = build_claude_env(config)

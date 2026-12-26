@@ -165,6 +165,51 @@ def fetch_branch_ancestors(branch: dict, max_depth: int = 50) -> list:
     return chain
 
 
+INHERIT_CAP = 8000   # 조상 브랜치 프롬프트 합산 상한(자). 웹 lib/branch-inherit.ts `INHERIT_CAP` · evolution scripts/prompt-bloat.py `CAP`
+                     # 과 같은 값이어야 한다 — 바꾸면 세 곳을 같이.
+_inherit_drop_logged: dict = {}   # {브랜치 id: 마지막으로 로그에 남긴 탈락 서명} — 같은 탈락을 턴마다 다시 찍지 않는다
+
+
+def inherit_ancestor_prompts(ancestors: list, cap: int = INHERIT_CAP) -> tuple:
+    """조상(루트→부모 순) 프롬프트를 가까운 부모부터 합산 cap 자까지 물려준다 → (상속 블록 목록(루트→부모 순), 탈락 정보 또는 None).
+    남은 예산보다 긴 조상을 만나면 그 조상과 더 먼 조상을 모두 빼고 「[…생략]」 한 줄만 남긴다 — 이 동작은 그대로다.
+    탈락 정보 = {"dropped": 빠진 조상 번호(가까운 것부터 · 프롬프트가 있는 것만), "budget_left": 남은 예산, "needed": 넘친 조상의 길이}.
+    2026-12-04 evolution 실측: 활성 573곳 중 12곳이 이렇게 끊겨 있었는데 어디에도 표시가 없었다 → 부르는 쪽이 로그를 남기고,
+    웹은 같은 규칙(lib/branch-inherit.ts)으로 프롬프트를 고치는 쪽에 경고한다."""
+    parts = []
+    budget = cap
+    nearest_first = list(reversed(ancestors))
+    for i, anc in enumerate(nearest_first):
+        ap = (anc.get("prompt") or "").strip()
+        if not ap:
+            continue
+        head = f"## (상속) 브랜치 #{anc.get('branch_number')} {anc.get('title','')} 프롬프트"
+        if len(ap) > budget:
+            parts.insert(0, f"{head}\n[…생략 — 조상 프롬프트 합산 상한({cap}자) 초과]")
+            dropped = [a.get("branch_number") for a in nearest_first[i:] if (a.get("prompt") or "").strip()]
+            return parts, {"dropped": dropped, "budget_left": budget, "needed": len(ap)}
+        parts.insert(0, f"{head}\n{ap}")
+        budget -= len(ap)
+    return parts, None
+
+
+def _log_inherit_drop(branch_id, drop):
+    """상속 탈락을 데몬 로그에 남긴다. 같은 브랜치의 같은 탈락은 데몬이 떠 있는 동안 한 번만 — 턴마다 찍으면 로그가 묻힌다.
+    탈락이 풀리면 기록을 지워, 다시 끊길 때 다시 남긴다. 로그가 프롬프트 만들기를 막지 않게 예외는 삼킨다."""
+    try:
+        if not drop:
+            _inherit_drop_logged.pop(branch_id, None)
+            return
+        sig = (tuple(drop["dropped"]), drop["budget_left"], drop["needed"])
+        if _inherit_drop_logged.get(branch_id) == sig:
+            return
+        _inherit_drop_logged[branch_id] = sig
+        logger.warning(f"Inherited prompt dropped for branch {branch_id}: ancestors {drop['dropped']} "
+                       f"(budget left {drop['budget_left']}, needed {drop['needed']})")
+    except Exception:
+        pass
+
+
 def update_branch_session(branch_id: int, session_id: str):
     """Update branch session_id via PATCH /api/bot/branch."""
     api_key = config.get("api_key", "")
@@ -260,17 +305,9 @@ def build_branch_prompt(branch: dict) -> str:
         branch_id = branch.get("id")
         # 브랜치 추가 프롬프트 (유저가 웹 UI에서 설정) + 조상 브랜치 프롬프트 상속(루트→부모 순, 합산 8000자 상한)
         ancestors = fetch_branch_ancestors(branch) if branch.get("parent_branch_id") else []
-        inherited_parts = []
-        budget = 8000
-        for anc in reversed(ancestors):  # 가까운 부모부터 예산 배정, 넘치면 먼 조상부터 탈락
-            ap = (anc.get("prompt") or "").strip()
-            if not ap:
-                continue
-            if len(ap) > budget:
-                inherited_parts.insert(0, f"## (상속) 브랜치 #{anc.get('branch_number')} {anc.get('title','')} 프롬프트\n[…생략 — 조상 프롬프트 합산 상한(8000자) 초과]")
-                break
-            inherited_parts.insert(0, f"## (상속) 브랜치 #{anc.get('branch_number')} {anc.get('title','')} 프롬프트\n{ap}")
-            budget -= len(ap)
+        # 가까운 부모부터 예산 배정, 넘치면 그 조상과 더 먼 조상이 탈락 — 탈락은 로그에 남긴다(동작은 그대로)
+        inherited_parts, inherit_drop = inherit_ancestor_prompts(ancestors)
+        _log_inherit_drop(branch_id, inherit_drop)
         branch_prompt = "\n\n".join(inherited_parts + ([branch.get("prompt")] if branch.get("prompt") else []))
         path_parts = [project_id] + [f"#{a.get('branch_number')} {a.get('title','')}" for a in ancestors] + [f"#{branch_num} {branch.get('title','')}"]
         parent_line = (

@@ -17,6 +17,8 @@ from daemon.globals import (
 )
 from daemon.limits import build_claude_env, seat_config_dir, resolve_account_name
 from daemon.api import api_request
+import model_families
+from daemon.models import resolve_claude
 from daemon.supabase import (
     resolve_user_id, get_project_dir, fetch_prompt_from_supabase,
     _fetch_project_settings,
@@ -291,7 +293,8 @@ def run_kanban_claude(
 
     # Model from project settings
     proj_settings = _fetch_project_settings(project_id)
-    model = proj_settings.get("model") or config.get("claude_model")
+    _raw = proj_settings.get("model")
+    model = resolve_claude((None if model_families.is_codex_code(_raw) else _raw) or config.get("claude_model"))
     if model:
         cmd.extend(["--model", model])
 

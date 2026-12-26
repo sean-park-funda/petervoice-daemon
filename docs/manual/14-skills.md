@@ -123,12 +123,13 @@ Home Portal: POST /api/skills/uninstall
 
 데몬 레포(`petervoice-daemon`)의 `skills/` 폴더에 포함된 스킬은 AutoUpdater를 통해 **전 고객에게 자동 배포**됨.
 
-### 번들 스킬 목록 (7종)
+### 번들 스킬 목록 (주요)
 
 | 스킬 | 설명 |
 |------|------|
 | `notion-api` | Notion 페이지 CRUD |
 | `pdf` | PDF 읽기/합치기/분할 |
+| `hwp` | 한글(hwp·hwpx) 파일 읽기(글·표·메모) · PDF 변환. 첫 실행 때 여는 도구 34MB 를 기기에 설치 |
 | `gmail` | 이메일 발송/검색 |
 | `google-calendar` | 일정 관리 |
 | `local-publish` | Cloudflare 터널 기반 로컬 퍼블리싱 |
@@ -145,6 +146,21 @@ Home Portal: POST /api/skills/uninstall
 ```
 
 번들 스킬은 마켓 UI 설치와 무관하게 레포에 포함되어 있으므로, 신규 고객도 데몬 설치 시 자동으로 받게 됨.
+
+## 스킬 목록이 문맥에서 차지하는 크기 (2026-12-05)
+
+Claude Code 는 세션을 열 때 설치된 스킬의 이름 + 설명을 한 덩어리(스킬 목록)로 문맥에 넣는다. 스킬이 많으면 이 덩어리가 고정비가 된다
+(Sean 맥: 143개 · 28,224자).
+
+- CLI 는 목록 예산(기본 문맥의 1%)을 넘으면 **덜 쓰는 스킬의 설명부터 빼고 이름만** 남긴다. 그래서 설명이 긴 스킬 몇 개가 예산을 다 쓰면
+  자주 쓰는 다른 스킬(`slack` 등)이 이름만 나간다.
+- 줄이는 손잡이는 SKILL.md 가 아니라 **Claude Code 설정**(`~/.claude/settings.json`)이다:
+  - `skillListingMaxDescChars`: 스킬 하나의 설명 글자 상한(기본 1,536). Sean 맥 · 숨고 맥은 `200`.
+  - `skillListingBudgetFraction`: 목록 예산(문맥 대비 비율). 환경변수 `SLASH_COMMAND_TOOL_CHAR_BUDGET` 은 글자 수로 고정.
+  - `skillOverrides`: 스킬별 `"name-only"`(이름만) · `"off"`(목록에서 뺌).
+- 실측(2026-12-05, CLI 2.1.337): 상한 200 → 목록 20,826자 · 호출당 −3,196 토큰 · 설명이 붙는 스킬 71 → 101개. 상한 150 → 16,802자(−4,858), 250 → 24,189자(−1,822).
+- 재는 법: 세션 기록(jsonl)의 `"type":"attachment"` 중 `skill_listing` 의 `content` 길이. 설정은 새로 여는 세션부터 먹는다.
+- 스킬 설명을 쓸 때: **앞 200자 안에 「무엇을 하는 스킬인지 + 언제 부르는지」** 가 들어가게 쓴다. 뒤쪽 트리거 나열은 잘릴 수 있다.
 
 ## 카테고리
 

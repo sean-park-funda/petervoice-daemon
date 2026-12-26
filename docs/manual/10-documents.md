@@ -35,6 +35,7 @@ Home Portal (맥미니 :3000)
 | code | .py, .js, .ts, .tsx, .css 등 | Prism 신택스 하이라이팅 + 줄번호 |
 | text | .txt, .csv, .json, .yaml 등 | 코드 뷰어 (하이라이팅) |
 | pdf | .pdf | iframe PDF 뷰어 |
+| file | .hwp, .hwpx | 한글 미리보기 — 브라우저 안에서 쪽 모양 그대로 그림(`components/hwp/`, 파일은 밖으로 안 나감). 암호·깨진 파일은 안내 문구 |
 | video | .mp4, .webm, .mov | HTML5 비디오 플레이어 |
 | audio | .mp3, .wav, .m4a, .flac | HTML5 오디오 플레이어 |
 | file | 기타 | 파일 정보 표시 (이름, 크기) |

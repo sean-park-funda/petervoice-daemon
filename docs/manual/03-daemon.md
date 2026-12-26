@@ -93,7 +93,6 @@ claude_daemon.py + scripts/daemon/
   "poll_interval_sec": 3,
   "stream_interval_sec": 2.0,
 
-  "claude_model": "claude-opus-5-5",
   "claude_effort": "medium",
   "claude_stdout_timeout_sec": 600,
   "claude_hard_timeout_sec": 900,
@@ -121,6 +120,8 @@ claude_daemon.py + scripts/daemon/
 }
 ```
 
+`claude_model` 은 보통 적지 않는다 — 없으면 웹의 「종류 → 버전」 표가 정한 기본 종류의 최신 버전으로 돈다(32장 「모델은 종류만 고른다」). 종류 이름(`opus` 등)을 적으면 이 머신의 기본 종류가 되고, 정식 ID 를 적으면 이 머신만 그 버전에 고정된다.
+
 > **동시 실행 칸(`max_concurrent`)은 실제로 도는 턴만 센다 (2026-11-03).** 같은 담당(프로젝트·브랜치)에 몰린 메시지는 칸을 쥐지 않고 디스패처 대기열(`daemon/dispatch.py`)에서 기다리며, 담당당 한 번에 한 턴만 돈다. 사람이 친 메시지가 자동 메시지(`[relay from:` · `[heartbeat]` 등)보다 먼저 시작한다. `human_reserved_lanes` 는 사람 메시지 전용 예비 칸 수 (기본 `max_concurrent // 4`, 최대 2 — 3칸이면 0). 로그 `[queue] msg #N → … started after Ns wait` 가 5초 넘게 기다린 메시지를 남긴다. 배경: 11/03 Sean 맥 12칸이 실제 실행 3 + 잠금 대기 9 로 차서 사람 메시지가 16분 기다렸다. **예외(2026-11-16, axl 작업대 카드 839 E):** 작업대 실무자 글 — 릴레이 머리 `[relay from:…]` 바로 뒤(줄바꿈 뒤)에 `[작업대 대화] ` 가 오는 메시지 — 는 릴레이 길로 와도 **사람 메시지**로 센다(`dispatch.py` `WORKBENCH_HUMAN`). 우선순위·예비 칸·부팅 완충은 사람과 같고, 자동 메시지 묶기에는 안 들어간다. `[시험 자리] `·`(○○ 시험) ` 표식이 앞에 붙은 글과 `[작업대 확인]`·`[작업 중지]` 는 자동 그대로. 배경: 11/03 11:35~12:13 맥 전체 칸 부족 때 실무자 글 4건이 예비 칸을 못 쓰고 3분 넘게 기다렸다.
 >
 > **쌓인 자동 메시지는 한 턴에 묶인다 (2026-11-12, Sean 「둘 다 해」).** 자동 턴을 시작할 때 같은 담당에게 대기 중인 릴레이·알림(`[relay from:` · `[외부 relay` · `[자료수신` · `[stall-check`)이 더 있으면 도착순으로 한 통에 묶어 한 턴으로 돈다 — 머리 `[자동 메시지 N건 묶음]`, 통마다 `━━━ i/N · #id · 시각(KST) ━━━`. 「A 가 맡아」 뒤에 온 「A 말고 B」 를 같은 턴에 보게 하고 턴 수를 줄인다(11/09 revenue-lab 부산진 중복 답). 사람 메시지·하트비트(`[heartbeat]`, 「할 일 없음」 조용한 회차 판정이 입력 1건 기준)·`[매니저]`·첨부·댓글(reply_to)·암호화 메시지는 묶지 않는다. 묶음 턴은 메시지 전부를 처리완료로 표시하고 답의 `reply_to` 에 전부를 넣는다(영구 큐에도 묶음 하나로). `merge_auto_messages`(기본 true, false 면 끔) · `merge_auto_max`(기본 10통, 본문 합 60,000자 상한). 릴레이의 `metadata.supersede` 키가 같은 옛 대기 메시지는 새 메시지가 들어오는 순간 대기열에서 빠지고 처리완료로 표시된다(서버 쪽 규칙은 11장 「대기 중 메시지 합치기·대체」). 이미 시작된 턴은 막지 못한다. 로그 `[queue] merged N auto msgs → <담당>: #a,#b` · `[queue] msg #N → <담당> dropped: superseded by #M`. 시험 `scripts/test_worker_dispatch.py`.
@@ -130,6 +131,7 @@ claude_daemon.py + scripts/daemon/
 > **급한 자동 메시지 먼저 (2026-11-25).** 자동 칸이 긴 턴으로 차 있으면 자동 메시지는 도착순으로 줄을 서는데, 그중 「사람이 기다리는 알림」(고객 문의 전달 등)까지 맨 뒤에 서면 안 된다. config `auto_priority_patterns`(정규식 목록, 기본 없음 = 꺼짐)에 **본문 머리부터** 맞는 자동 메시지는 「급한 자동」으로 세어 사람 메시지 다음·나머지 자동 메시지 앞에 선다(담당이 달라도, 같은 담당 안에서도. 같은 종류끼리는 도착순). 식은 `re.match` 로 본문 앞 400자에만 대 보므로 `^` 로 시작해 보낸 담당까지 좁게 쓴다 — 예: `"^\\[relay from:revenue-lab branch:(959|1085)\\]\\s*\\[숨고 (고객 추가 메시지|진행 중 방)"` (JSON 안이라 역슬래시가 둘). 무엇이 급한지는 보내는 담당이 아니라 **기계 주인이 config 로 정한다** — 보내는 쪽 표식으로 받으면 담당마다 자기 릴레이를 급하다고 붙여 순서가 다시 무너진다. `auto_priority_extra_lanes`(기본 0)를 주면 급한 자동 턴은 자동 칸이 다 차도 사람 예비 칸을 그만큼 빌려 시작한다(사람 칸은 최소 1개 남긴다 — 예비 2 면 최대 1칸. 부팅 완충 중에는 빌리지 않는다). 급한 대우로 동시에 도는 턴은 자동 칸의 절반까지이고, 넘으면 급한 메시지도 도착순으로 선다(하트비트·릴레이가 굶지 않게). 묶기는 그대로라 급한 메시지가 턴을 열 때 같은 담당에 쌓인 다른 릴레이도 도착순으로 같이 묶인다. **담당당 한 턴 규칙은 넘지 않는다** — 그 담당이 이미 긴 턴(예: 60분 하트비트)을 돌고 있으면 그 턴이 끝나야 시작하므로, 급한 알림을 받는 담당의 긴 자동 작업은 `active_hours`(매뉴얼 12)로 한가한 시간에 두거나 다른 담당으로 뺀다. 로그: 시작 때 `[queue] priority auto: N pattern(s), auto cap A → priority cap P of M, at most K priority turns at once`, 급한 턴마다 `[queue] msg #… started after Ns wait (…) [priority #id]`(대기 시간과 무관하게 남는다). 배경: 11/25 11:00~15:50 Sean 맥 자동 칸 10개가 20~60분 턴으로 차 자동 턴 164개의 대기 중앙값이 22분(전 주 낮 1~3분), 숨고 고객이 결제 요청을 20분 동안 5번 재촉했다(revenue-lab #946 카드 981). 설정을 바꾸면 데몬 재시작이 필요하다 — 재시작은 돌던 턴을 전부 끊어 처음부터 다시 돌리므로(긴 턴은 그만큼 더 길어진다) 칸이 차 있는 시간대는 피한다. 재시작으로 끊긴 **묶음 턴**이 복구될 때도 자동으로 세고(칸 하나라도 급한 패턴에 맞으면 급한 줄), 사람 예비 칸을 쓰지 않는다(2026-11-25 수정 — 전에는 복구된 묶음이 사람 메시지로 세어져 예비 칸을 차지했다). 시험 `scripts/test_worker_dispatch.py` 14~24.
 >
 > **실행 파일 공백 재시도 (2026-11-16).** claude 를 띄울 때 `FileNotFoundError`(업데이터가 npm 으로 CLI 를 교체하는 수십 초 동안 `/opt/homebrew/bin/claude` 심링크가 끊김)가 나면 바로 오류를 돌려주지 않고 3초 간격으로 `claude_spawn_retry_sec`(기본 120초)까지 경로를 다시 찾아 재시도한다(`daemon/utils.popen_retry_missing_binary`). 로그 `[spawn] … missing — updater reinstalling? retrying up to 120s`. 11/10~15 Sean 맥에서 이 공백에 걸린 턴 16건이 `(Claude 실행 오류: [Errno 2] …)` 로 끝났다. **공백이 공백으로 끝나지 않을 때(2026-11-17)**: 실행 파일이 계속 없으면 업데이터가 다음 5분 점검에서 「복구」(아래 CLI 교체 시점 절)를 돌려 다시 깐다. 업데이터가 CLI 를 설치하는 동안(`globals.cli_install_inflight`)에는 이 재시도가 설치가 끝날 때까지(최대 `cli_install_timeout_sec`) 기다린다.
+> **(2026-12-05) 못 도는 실행 파일도 같은 길로.** npm 이 플랫폼 패키지를 못 받은 채 끝나면 `claude` 가 500바이트 글자 파일로 남아 `Errno 8 Exec format error` 가 난다 — 이것(과 `Errno 26`)도 같은 재시도를 타고, 실패할 때마다 업데이터를 깨워(`globals.cli_check_kick`, 20초 간격) 5분 주기를 기다리지 않고 복구를 당긴다. 복구(지우기 + 재설치) 전체가 `cli_install_inflight` 구간이라 그 사이 시작한 턴은 설치가 끝날 때까지 기다린다. 로그 `[spawn] … missing or not runnable`.
 
 ## 파일 구조
 
@@ -187,13 +189,18 @@ POST /api/bot/reply (is_final=true)
   + 툴 로그 별도 메시지 (subtype='tool_log')
 ```
 
-### 실행 중인 턴에 메시지 넣기 (2026-11-30 · config `stream_input`, 기본 꺼짐)
+### 실행 중인 턴에 메시지 넣기 (2026-11-30 · 설치형 맥은 2026-12-06 부터 기본 켜짐)
 
 턴이 도는 동안 같은 담당에게 **사람이 보낸 메시지**를 그 턴에 바로 넣는다(예전에는 대기열에서 턴이 끝나길 기다렸다 따로 한 턴).
 「덧붙임인지 · 바꾸라는 것인지」는 사람이 고르지 않고 에이전트가 글을 보고 판단한다.
 
+- **기본 켜짐 (2026-12-06 Sean 「설치형에다가 다 기본으로 넣어 줘」)**: config 에 `stream_input` 줄이 없으면 켜진다. 끄려면 `stream_input: false` + 데몬 재시작.
+- **CLI 판 확인**: 줄이 없을 때는 설치된 `claude --version` 이 **2.1.332 이상**일 때만 켠다(그 판에서 실험 · 운영 확인). 낮거나 판을 못 알아내면 예전처럼 다음 턴으로 간다 — 턴이 깨지지 않는다. 확인은 뒤에서 돌고(10분마다 · 못 알아냈으면 1분 뒤) 상태가 바뀌면 로그 `[live] mid-turn input on by default — Claude CLI x.y.z` / `mid-turn input off — Claude CLI x.y.z is older than 2.1.332` 가 남는다. `stream_input: true` 로 적은 설치는 판과 상관없이 켠다.
+- **켜졌는지 보기**: 박스 DB `user_status.mid_turn_input`(기기는 `daemon_devices.mid_turn_input`) — 데몬이 하트비트로 신고한 값이다.
+- **시간 제한**: 실행 중에 넣은 사람 글을 에이전트가 읽으면 턴 시간 제한(`claude_hard_timeout_sec` · `…_with_tools_sec`)을 그 순간부터 다시 센다 — 예전에는 그 글이 새 턴이 되어 제한을 처음부터 받았기 때문이다. 자동 메시지(릴레이)는 다시 세지 않는다.
+
 ```
-config stream_input: true
+config stream_input: 없음(기본) 또는 true
   → claude -p --input-format stream-json --replay-user-messages …   (본문은 인자가 아니라 stdin 첫 줄)
   → 턴이 도는 중 사람 메시지 도착 → 같은 프로세스 stdin 에 한 줄 더 (daemon/live_turns.py LiveTurn.inject)
   → CLI 가 돌던 도구 호출이 끝나면 같은 턴에서 읽는다 · 읽은 순간 uuid 를 되돌려 준다 → 「읽음」
@@ -206,6 +213,10 @@ config stream_input: true
 - **잃지 않는 장치**: 넣은 메시지는 넣는 순간 처리완료로 적힌다. 에이전트가 읽은 것은 그 턴 답의 `reply_to` 에 들어가고, 못 읽은 채 턴 · 프로세스가 끝난 것은 `_live_requeue` 표시로 대기열에 돌아가 자기 턴으로 돈다. 재시도(과부하 · 컨텍스트 초과 등)로 프로세스를 다시 띄우면 못 읽힌 것을 이어받아 다시 넣는다.
 - **중단**: 웹의 중단은 SIGINT 대신 `control_request interrupt` 로 간다 — 도구만 취소되고 프로세스 · 세션은 남는다. 줄 선 메시지가 있으면 중단 안내 뒤에 이어서 읽는다(「이거 말고 저거」를 치고 중단을 누른 경우). 10초 안에 반응이 없으면 예전처럼 프로세스 그룹을 끝낸다.
 - **웹 표시**: 넣을 때 `POST /api/bot/read {state:"queued"}`, 읽힐 때 `{state:"read"}` → 채팅 말풍선의 「대기 중 → 읽음」. 하트비트 payload 의 `mid_turn_input` 으로 웹이 음성 「지금 말하기」 문구를 가른다.
+- **유저가 지운 「대기 중」 메시지 거두기 (2026-12-21)**: 넣은 글이 안 읽힌 동안 유저가 웹에서 삭제를 누르면, 그 턴의 멈춤 폴러가 2초마다 하는 상태 조회에 「안 읽힌 사람 메시지 id」를 얹어(`GET /api/bot/status?midturn=…`) `cancel_ids` 로 받는다. 데몬은 CLI 에 제어 요청 `cancel_async_message {message_uuid}` 를 보내고(`LiveTurn.cancel`), 답이 `cancelled: true` 면 그 통을 장부에서 빼고 디스크 큐 기록을 지운 뒤 `POST /api/bot/read {state:"cancelled"}` 로 서버의 메시지를 지운다. 같은 통에 같이 탔던 릴레이는 턴이 끝날 때 대기열로 돌아가 자기 턴으로 돈다.
+  - 답이 `false` 면 통은 장부에 그대로 둔다 — 읽히면 평소처럼 「읽음」(메시지는 남는다), 끝내 안 읽히고 턴이 끝나면 대기열로 돌아가고, **그 글의 턴이 시작되기 직전에** 삭제 요청이 걸렸는지 다시 물어 걸렸으면 돌리지 않고 지운다(`live_turns.cancel_requests`). 재시작으로 디스크 기록에서 되살아난 글(`_live_injected` 표시)도 같은 확인을 거친다. (CLI 2.1.353 실험: 턴이 막 끝난 순간에 넣고 곧바로 거두면 `false` 인데도 그 글이 안 도는 수가 있어 `false` 를 「읽힌다」로 단정하지 않는다.)
+  - 웹의 삭제 버튼은 데몬이 「대기 중」과 함께 `cancellable: true` 를 보낸 글에만 생긴다. CLI 가 그 제어 요청을 모른다고 답하면(`unsupported_request`) 그 뒤로는 보내지 않고, 이미 표시한 글에는 `state:"kept"` 로 버튼을 내린다.
+  - 로그: `user deleted waiting message(s) #id — asking the CLI to withdraw` · `waiting message #id withdrawn before it was read (deleted by the user)` · `the CLI did not withdraw a waiting message` · `msg #id was deleted by the user while it waited — not run`
 - **범위**: Claude 엔진의 본 세션 턴만. 팀 세션 · 코덱스 · 제미나이 · 윈도우 · 클라우드 데몬은 현행(다음 턴) 그대로.
 - **순서 보존**: 그 담당에 사람 메시지가 이미 줄 서 있으면 새 메시지를 턴에 먼저 넣지 않고 그 뒤에 세운다. 넣는 일은 한 줄짜리 실행기(`live-inject`)가 도착순으로 한다.
 - 로그: `delivered into the running turn of <담당>` · `[live] <담당>: mid-turn message read after N.Ns (#id)` · `was not read before the turn ended — requeued`
@@ -336,8 +347,32 @@ Claude Code 의 `/advisor <모델>` 은 `-p` 에서도 동작하고 값을 `~/.c
 - **자동 비우기(`daemon/autoreset.py`, 2시간 주기)** 임계: 수명 48h · 메시지 500 · 전사 10MB · **문맥 25만 토큰**(2026-10-31 추가 — 전사 꼬리의 마지막
   assistant usage = 입력+캐시 쓰기+캐시 읽기. 파일 크기보다 문맥이 비용을 정한다). 컨텍스트 저장이 3회 연속 실패하면 저장 없이 리셋(좀비 세션).
   config: `session_max_context_tokens`(0=끔) · `session_summary_max_failures`.
+  - **메시지 적은 세션(3건 이하 · `session_stale_message_count`)은 LLM 요약 없이 리셋하되 메모는 남긴다(2026-12-05)**: 최근 대화 발췌 20건 +
+    서버에 있던 메모를 인계 메모로 저장한다(호출 0 · 머리말 `[메시지 적은 세션 자동 리셋 — 요약 없이 최근 대화 원본]`). 전에는 메모를 갱신하지 않아,
+    긴 턴 한두 번으로 문맥 25만을 넘긴 세션(큰 작업)이 지워지면 새 세션이 그 앞 세션의 메모만 들고 열렸다(Sean 맥 8일 254건 · 문맥 중앙값 28만).
+    프로젝트 잠금을 쥐고 하므로 턴이나 쉼 요약이 도는 담당은 다음 주기로 넘긴다(전에는 도는 턴 밑에서 리셋해 무효가 됐다). 최근 대화 · 기존 메모를 못 읽었거나
+    저장이 실패해도 다음 주기로 미룬다(위 실패 상한과 같고 횟수는 따로 센다). 확인: 로그 `auto-reset stale (…, memo saved|empty|failed|skip|off)`. 끄기 `session_stale_memo: false`(데몬 재시작 뒤 적용 — 이 값은 시작할 때만 읽는다).
 - **비우기 전 회고(`session_retro`, 2026-10-31)**: 요약 호출 한 번에 「`docs/playbook.md` 에 `## 회고 <날짜> (세션 리셋 전)` 절(잘 된 방법·실패·유저 피드백,
   15줄, 근거 괄호, 대화에 있던 것만) → 인계 요약」을 시킨다. 다음 세션 인계 메모 끝에 플레이북 안내가 붙는다. 끄기 `session_retro.enabled=false`.
+- **쉼 요약(`daemon/idlecompact.py`, 2026-12-05 · 기본 꺼짐)**: 1시간 넘게 쉬고 이어 간 턴은 프롬프트 캐시가 식어 대화 전체를 다시 쓴다. 그래서 마지막 턴 뒤
+  **50~58분** 쉬었고 문맥이 15만 토큰 이상인 본 세션을 캐시가 따뜻할 때 위와 같은 요약(회고 포함)으로 저장하고 리셋해 둔다 → 다음 메시지는 새 세션 + 인계 메모.
+  턴이 돌고 있거나 대기 메시지가 있으면 · 마지막 턴 뒤 계정 자리가 바뀌었으면(캐시는 계정별 — 세션 기록 `seat_dir` 로 판정) · 요약이 실패했으면 아무것도 하지 않는다.
+  요약이 도는 동안 온 메시지는 프로젝트 잠금에서 기다렸다가 새 세션으로 시작한다. config `session_idle_compact`:
+  `{"enabled": true, "projects": ["<담당 키>" 또는 "*"], "include_branches": false, "idle_min": 50, "max_idle_min": 58, "min_context_tokens": 150000, "retro": true, "retro_branches": false}`
+  — `"*"` 는 **브랜치까지 전부**다(`include_branches` 값과 무관). 본 세션만 넓히려면 루트 프로젝트 id 를 나열한다(새 프로젝트는 목록에 손으로 더한다).
+  브랜치 하나만 켜려면 `"branch:<번호>"` 를 목록에 넣는다. **브랜치의 쉼 요약은 회고 없이 요약만 한다**(2026-12-23 · `retro_branches` 기본 끔) — 자기 폴더가 없는 브랜치의
+  회고는 부모 루트의 `docs/playbook.md` 에 쌓여, 하트비트 브랜치가 루트 담당의 기록을 밀어낸다. 2시간 스윕 · `/reset` 의 브랜치 회고는 그대로다.
+  **config.json 을 고치면 재시작 없이 다음 주기(2분)부터 적용**(끄기도 같다). 확인: 로그 `[idle-compact] settings changed/start/done/kept/skip`, 기록 `~/.claude-daemon/idle-compact.jsonl`
+  (쉼 · 문맥 · 걸린 시간 · 캐시 읽기/쓰기 · warm · `session_cost_usd` 는 요약 한 번이 아니라 이어받은 세션의 누적값). 근거 실측(전사 98건): 요약 호출의 캐시 읽기 비중은 쉼 50~60분 0.95, 60분을 넘으면 0.04.
+- **인계 메모를 받는 세션(2026-12-04)**: 새 세션의 시스템 프롬프트 끝에 저장된 메모(「이전 세션 컨텍스트」)가 한 번 붙는다 — 루트 프로젝트(`build_project_prompt`)와
+  **브랜치**(`_run_claude` 브랜치 길, 본 세션 키만). 브랜치는 12/04 전까지 주입이 없어 자동 비우기가 저장한 메모를 읽는 곳이 없었다(8일 실측 저장 397 · 주입 0).
+  칸반 카드 · 팀 세션 · 데모는 받지 않는다. 확인: 로그 `Injecting session context for <담당> (N chars)`.
+  2026-12-15 부터 Codex · Gemini 브랜치의 새 세션도 받는다.
+- **엔진을 바꿨을 때(2026-12-15)**: 세션은 엔진마다 따로라, 담당의 엔진(claude · codex · gemini)이 바뀐 첫 턴에 데몬이 대화를 잇는다 — 새 엔진에 세션이 남아 있으면
+  이어받고 떠나 있던 구간의 대화를 메시지 앞에 붙이고, 없으면 인계 메모를 새로 저장해 새 세션으로 연다(`daemon/engine_handoff.py`). 자세한 것은 32장.
+- **세션 기록 파일을 잃었을 때(`No conversation found`, 2026-12-04)**: 요약을 시킬 세션이 없으므로 최근 대화 발췌(인계 메모와 같은 20건 · 3,000자)를 메모로 남기고
+  새 세션으로 다시 돈다(`sessions.save_lost_session_memo`). 서버에 있던 메모는 지우지 않고 「그 전에 저장돼 있던 인계 메모」로 뒤에 붙인다(4만 자 상한).
+  남길 대화가 없거나 기존 메모를 못 읽으면 아무것도 쓰지 않는다. 생기는 경우: 담당을 다른 맥 · 폴더로 옮겼을 때, CLI 가 오래된 기록 파일을 지웠을 때.
 - **CLI 자동 압축 창**: config `claude_auto_compact_window`(토큰)를 두면 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 로 Claude Code 가 그 근처에서 같은 세션 안에서
   압축한다(기본 모델 창 1M — 실측 24건 전부 96.5만+에서 압축). 기본 미설정, 값은 Sean 결정.
 
@@ -454,6 +489,7 @@ agent:
 - 설치가 실패한 버전은 `cli_update_retry_sec`(기본 6시간) 동안 다시 시도하지 않는다(다른 버전이 나오면 바로). 전엔 같은 버전을 5분마다 283회/일 실패·롤백하며 매번 공백을 만들었다.
 - **플랫폼 패키지(`@anthropic-ai/claude-code-darwin-arm64` 등)를 전역에 따로 깔지 않는다.** 본체의 optionalDependencies 로 따라온다. 전역 최상위에 따로 있으면 설치 전에 `npm rm -g` 로 치운다 — 2.1.32x 의 `install.cjs` 는 두 벌이면 "Two copies of the native package" 로 설치를 거절한다(11/10~15 실패 원인). 설치 뒤 실행이 안 되면 공식 처방(본체·플랫폼 둘 다 지우고 재설치)을 한 번만 더 해 보고, 그래도 안 되면 ERROR 로그와 수동 명령을 남긴다.
 - **복구는 업데이트와 다른 규칙이다 (2026-11-17).** `claude` 실행 파일이 없거나(`Errno 2`) `--version` 이 두 사이클 연속 실패하면 장애로 보고, 턴 유무·6시간 백오프를 기다리지 않고 **바로 공식 처방으로 다시 깐다**(스트레이 플랫폼 패키지·죽은 npm 의 `.claude-code-XXXX` 찌꺼기·본체를 지우고 `npm i -g @anthropic-ai/claude-code@최신`). 부팅 완충(`cli_update_boot_grace_sec`)과 `cli_repair_retry_sec`(기본 30분, 복구 시도 간격)만 지킨다. 로그 `[updater] Claude CLI binary missing (Errno 2) — repairing now …` → `Claude CLI repaired: 2.1.326`. 배경: 11/15~16 고객 맥 3곳(안형수·박태준·이정욱 테넌트)에서 설치가 아래 타임아웃에 죽어 실행 파일이 사라졌는데, 전 코드는 `claude --version` 실패를 「건너뜀」으로 처리해 30~36시간 동안 아무도 다시 깔지 않았다(사고 기록 `docs/incidents/2026-11-17-claude-cli-missing-npm-timeout.md`).
+- **있는데 못 도는 실행 파일 (2026-12-05).** `claude --version` 이 `OSError`(글자 파일 `Errno 8` 등)로 못 뜨는 것도 복구 대상이다 — 전에는 이 예외가 점검 밖으로 빠져나가 `CLI update check failed (non-blocking)` 만 5분마다 찍혔다(안형수 대표 맥 85분 정지, `docs/incidents/2026-12-05-claude-cli-stub-errno8.md`). 두 번 연속이고 처음 본 뒤 60초가 지나면 깨끗한 재설치, 우리 설치 직후에 깨진 것이면 같은 점검에서 바로. 실행 확인이 10초 안에 안 끝나면 「모름」으로 두고 세지 않는다. 다른 npm 이 claude-code 를 설치 중이면 끝나길 기다리고(설치 상한까지), **전역 npm 폴더가 다른 OS 계정 것이면 복구 · 업데이트를 시도하지 않고** `cannot repair from this account … owner=<계정>` 을 남긴다(한 맥에서 두 계정이 실행 파일 하나를 같이 쓰는 경우 — 주인 계정 쪽에서 고친다).
 - **설치 상한은 `cli_install_timeout_sec`(기본 900초, 바닥 300초).** 전엔 180초였고 고객 맥에서는 `npm install -g @anthropic-ai/claude-code` 가 3~5분 걸린다(플랫폼 바이너리 138MB). 상한에 걸려 npm 을 죽이면 옛 패키지는 치워지고 새 패키지의 실행 파일 링크는 안 만들어진 채 남는다 — 그래서 상한을 넉넉히 두고, 데몬 종료 드레인도 설치가 진행 중이면(`globals.cli_install_inflight`) 끝날 때까지 기다린다(자발 종료·재시작 한정. `launchctl stop` 은 plist `ExitTimeOut` 120초 뒤 launchd 가 죽인다). 그래도 죽었으면 위 복구가 30분 안에 다시 깐다.
 - Codex 「설치돼 있는데 안 돎 → 재설치」 복구는 부팅 완충 중·첫 관측에서는 하지 않는다(두 사이클 연속 관측 뒤). codex 가 애초에 없는 기계(실행 파일도 npm 전역 목록에도 없음)는 건너뛴다(11/17 — 전엔 매 5분 `Errno 2 'codex'` 경고를 남겼다).
 - 로그: `[updater] Claude CLI 2.1.325 available — deferred (3 turn(s) in flight)`(같은 사유는 한 번만) · `… update failed: … — next try for 2.1.325 in 6h` · `removing stray top-level @anthropic-ai/claude-code-darwin-arm64`.
@@ -735,6 +771,25 @@ tail -20 ~/.claude-daemon/daemon.log | grep account
 | config_dir 경로에 오타 | 폴더를 못 찾아서 인증 실패 | `ls ~/.claude-account-b/.claude/` 로 폴더 존재 확인 |
 
 ---
+
+### 설정 화면 「Claude 재로그인」 (설정 → 연결) — 2026-12-19 정리
+
+채팅의 「재로그인」과 같은 엔진(`daemon/relogin.py`)을 쓴다. 웹이 `user_status.relogin_state` 에 요청을 적으면 데몬(`daemon/relogin_settings.py`)이 5초마다 보고 `claude auth login` 을 띄워 링크를 돌려준다. 로그인하는 폴더는 기본 계정(계정 자리가 걸려 있으면 그 자리)이다.
+
+- 상태: `requested`(화면) → `starting` → `url_ready`(링크) → `code_submitted`(화면) → `verifying` → `done`/`failed`. `null` 은 유저의 [취소] — 데몬이 띄워 둔 로그인 프로세스를 끝낸다.
+- **방금 누른 쪽이 이긴다**: [재로그인 시작]을 누를 때 앞선 로그인(취소 직후의 것 · 인증 만료로 채팅에 먼저 뜬 것)이 살아 있으면 그것을 끝내고 새 링크를 만든다. 끝낸 것이 채팅 재로그인이면 그 채팅에 「이 채팅에서 진행하던 로그인은 멈췄다」 한 줄이 간다. 서버에 「starting」을 쓰지 못하면(통신 끊김) 앞선 로그인을 끊지 않고 5초 뒤 다시 한다 — 먼저 끊고 새 로그인을 못 띄우면 둘 다 잃는다.
+- **늦은 알림은 쓰지 않는다**: 취소되거나 새 요청으로 바뀐 옛 로그인이 뒤늦게 보내는 링크·결과는 DB 에 쓰지 않는다(로그 `late '…' from a login that was cancelled or replaced — not written`). 새 요청이 죽은 링크나 가짜 「완료」를 받지 않게 하는 장치다.
+- 화면에 보이는 상태는 DB 값 그대로가 아니다(웹 `lib/relogin.ts`): 완료 · 실패는 10분만 보이고, 데몬이 60초 안에 요청을 받아 가지 않으면 「비서가 응답하지 않아요」, 데몬이 쥐고 멈춘 상태(재시작 · 통신 끊김)는 제한 시간이 지나면 실패로 보인다.
+- **클라우드 계정에는 이 버튼이 없다** — 받아 줄 데몬이 없어 채팅의 「재로그인」으로만 한다(화면에 그 한 줄만 보인다).
+- 기기(한 계정 · 여러 기기)의 로그인은 이 화면으로 못 한다. 계정 줄은 본기기 것이다 — 기기는 그 기기 프로젝트의 채팅에서 「재로그인」.
+
+| 증상 | 원인 | 확인 · 해결 |
+|------|------|------|
+| 「비서가 응답하지 않아요」 | 맥이 꺼졌거나 데몬이 멈춤 · 옛 판 데몬이 앞선 로그인(최대 10분)에 묶임 | 데몬 생존(`user_status.last_heartbeat`) → 살아 있으면 채팅에 「재로그인」 |
+| 링크는 떴는데 코드를 넣으면 실패 | 다른 링크(채팅에 온 옛 링크)의 코드 · 10분 경과 · 그 사이 데몬 재시작 | [다시 시도]로 새 링크를 받아 그 링크로 로그인 |
+| 방금 됐는데 화면이 처음 상태 | 완료 표시는 10분만 보인다 | 정상. 데몬 로그 `[relogin] login successful` 로 확인 |
+
+로그: `[relogin-settings] engine started` → `url_ready -> DB` → `code injected` → `done -> DB`. 그 밖에 `new request supersedes an active …`(앞선 로그인을 끝냄), `DB said … but no such login is running here`(재시작 등으로 어긋난 상태를 닫음). 시험: `python3 scripts/test_relogin_settings.py`(가짜 CLI, 실제 로그인은 건드리지 않는다).
 
 ## launchd 관리
 
