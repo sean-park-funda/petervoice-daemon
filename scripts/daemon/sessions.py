@@ -925,7 +925,8 @@ def _build_session_context_prompt(project: str) -> str:
         return ""
     try:
         view = memo_view(summary, recent_taper())      # 붙일 때만 줄인다 — 저장분은 그대로(위 「인계 메모를 줄여서 붙이기」)
-        if view != summary:
+        # 상한을 몇 자만 넘긴 글뿐이면 [잘림] 표시 · 제목 줄이 벌어들인 것보다 길다(12-27 실측 32건 중 3건, +11 · +40 · +95자) — 그때는 저장분을 붙인다
+        if view != summary and len(view) < len(summary):
             logger.info(f"[memo] {project} view {len(summary):,} → {len(view):,} chars")
             summary = view
     except Exception as e:  # noqa: BLE001 — 줄이다 틀어지면 저장된 그대로 붙인다(메모 없이 여는 것보다 긴 편이 낫다)
