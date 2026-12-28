@@ -452,7 +452,7 @@ worker.mark_message_processed = lambda i: marked.append(i)
 worker.decrypt_message = lambda m: m
 worker.resolve_user_id = lambda: None
 worker.rewrite_for_voice = lambda s: s
-worker.resolve_files = lambda files: ([], [])
+worker.resolve_files = lambda files, strict=False: ([], [])
 dsupa._fetch_project_settings = lambda p: {}
 dteam.is_team_project = lambda p: False
 states = []

@@ -457,8 +457,9 @@ def process_kanban_message(msg: dict):
 
     # Save reply
     if response:
-        from daemon.claude_runner import rewrite_for_voice
-        response = rewrite_for_voice(response)
+        if not read_guard.guarded(f"kanban:{card_id}"):   # 다시 쓰는 클로드는 막이 밖에서 돈다
+            from daemon.claude_runner import rewrite_for_voice
+            response = rewrite_for_voice(response)
         save_kanban_reply(card_id, response, "bot")
 
     logger.info(f"[{bot_name}] Kanban replied card=#{card_id}: {len(response)} chars")

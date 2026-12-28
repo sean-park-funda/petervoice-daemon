@@ -233,7 +233,8 @@ class Worker(threading.Thread):
         files = msg.get("files", [])
         # downloaded_paths = 프롬프트에 넘길 전체 경로, _ephemeral_paths = 처리 후 삭제할 임시 다운로드만
         # (local_path 파일은 유저 docs/uploaded 원본이라 삭제 금지)
-        downloaded_paths, _ephemeral_paths = resolve_files(files) if files else ([], [])
+        from daemon import member_gate, read_guard
+        downloaded_paths, _ephemeral_paths = resolve_files(files, member_gate.strict_files(msg, project)) if files else ([], [])
 
         if not text and not downloaded_paths:
             return
@@ -246,7 +247,6 @@ class Worker(threading.Thread):
         self.heartbeat(is_working=True, current_task=f"{text[:50]}", project=project)
 
         # ── 기업용 회사의 직원이 보낸 글 (2026-12-28) — 데몬 명령은 관리자만, 방에는 읽기 막이 ──
-        from daemon import member_gate, read_guard
         _company_member = member_gate.is_company_member(msg)
         _notice = member_gate.own_space_notice(text) if g.MEMBER_SPACE else member_gate.blocked_notice(text) if _company_member else None
         if _notice:
@@ -259,7 +259,8 @@ class Worker(threading.Thread):
         try:
             if _company_member and read_guard.note_member(project):
                 logger.info(f"[read-guard] {project} is guarded from now on (a company member wrote here)")
-            read_guard.note_files(project, downloaded_paths, get_project_dir(project), _company_member)
+            # 직원 글에 적힌 local_path 는 이 방에 열어 주지 않는다 — 데몬이 방금 내려받은 것만
+            read_guard.note_files(project, _ephemeral_paths if _company_member else downloaded_paths, get_project_dir(project), _company_member)
             if read_guard.guarded(project):
                 read_guard.prepare(project, get_project_dir(project))
         except (read_guard.ReadGuardError, OSError) as e:
@@ -567,6 +568,7 @@ class Worker(threading.Thread):
                 _handoff = None
             _turn_started = time.time()
 
+        g.turn_tl.msg_id = msg_id if type(msg_id) is int else None   # 이 턴의 사용량이 누구의 글에서 나왔는지 서버가 찾는다
         if _is_team and process_team_message:
             response, tool_lines = process_team_message(
                 prompt_text, project, self, msg_id, _branch_id,
@@ -656,7 +658,7 @@ class Worker(threading.Thread):
             # Rewriter — skip for manager-injected messages
             from daemon.manager.thread import ManagerThread
             is_manager_msg = text.startswith(ManagerThread.MANAGER_PREFIX)
-            _do_rewrite = not text.startswith("/") and not is_manager_msg
+            _do_rewrite = not text.startswith("/") and not is_manager_msg and not read_guard.guarded(project)   # 다시 쓰는 클로드는 막이 밖에서 돈다
 
             # 발화가 여러 개면 각각 별도 메시지로 → 각자 자기 시각이 찍혀 맥락 파악이 쉬워진다.
             # 하나뿐이면(대부분) 기존과 동일하게 합본 하나만 보낸다.
@@ -791,7 +793,7 @@ class Worker(threading.Thread):
         files = m.get("files", [])
         if files and getattr(live, "guarded", False):
             return False   # 돌고 있는 턴의 막이는 이 첨부를 모른다 — 다음 턴에서 연다
-        paths, ephemeral = resolve_files(files) if files else ([], [])
+        paths, ephemeral = resolve_files(files, member_gate.strict_files(m, project)) if files else ([], [])
         if not text and not paths:
             return False
         body = _with_file_lines(with_sender(m, _with_reply_context(m, text)), paths)
@@ -947,6 +949,7 @@ class Worker(threading.Thread):
                     except Exception:
                         pass
         finally:
+            g.turn_tl.msg_id = None   # 이 스레드가 다음에 하는 일(칸반 등)의 사용량이 이 글의 것으로 세이지 않게
             with active_projects_lock:
                 active_projects.discard(project)
             with self._spawned_lock:

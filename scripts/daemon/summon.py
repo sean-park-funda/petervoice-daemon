@@ -295,6 +295,9 @@ def _run_summon_session(session: dict):
 
             # 결과를 docs/에 저장
             try:
+                from daemon import read_guard
+                if read_guard.guarded(host_project):
+                    raise PermissionError("guarded room — the daemon does not write into its folder")
                 docs_dir = Path(cwd) / "docs" / "summon"
                 docs_dir.mkdir(parents=True, exist_ok=True)
                 result_path = docs_dir / f"summon-{session_id}.md"

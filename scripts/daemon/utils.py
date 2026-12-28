@@ -1,6 +1,8 @@
 """Utility functions: JSON I/O, ANSI strip, text split, file download."""
 
 import errno
+import http.client
+import ipaddress
 import re
 import json
 import time
@@ -79,7 +81,35 @@ def popen_retry_missing_binary(popen, cmd: list, *, resolve=None, retry_sec: flo
             sleep(interval)
 
 
-def download_files(files: list[dict]) -> list[Path]:
+class _PublicOnly(http.client.HTTPSConnection):
+    """맥 안(홈포탈 등)이나 사무실 망으로는 붙지 않는 연결. 이름이 아니라 실제로 붙은 상대의 주소를 본다 — 요청을 보내기 전이고, 옮겨 간 곳
+    (redirect)에서도 다시 본다."""
+
+    def connect(self):
+        super().connect()
+        peer = ipaddress.ip_address(self.sock.getpeername()[0].split("%")[0])
+        if not (getattr(peer, "ipv4_mapped", None) or peer).is_global:
+            self.close()
+            raise PermissionError(f"not a public address: {peer}")
+
+
+class _PublicHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PublicOnly, req)
+
+
+def _opener(strict: bool) -> urllib.request.OpenerDirector:
+    """첨부를 받는 길 — 웹 주소만. file: 을 열면 주소 한 줄로 이 컴퓨터의 아무 파일이나 방에 넘어간다(데몬은 읽기 막이 밖에서 돈다).
+    strict(직원이 쓰는 방)는 https 이면서 공개된 주소만."""
+    opener = urllib.request.OpenerDirector()
+    handlers = [urllib.request.ProxyHandler({}), _PublicHandler()] if strict else \
+               [urllib.request.ProxyHandler(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler()]
+    for h in [*handlers, urllib.request.UnknownHandler(), urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPRedirectHandler(), urllib.request.HTTPErrorProcessor()]:
+        opener.add_handler(h)
+    return opener
+
+
+def download_files(files: list[dict], strict: bool = False) -> list[Path]:
     """Download files from Supabase Storage URLs to local directory.
     Returns list of local file paths."""
     if not files:
@@ -88,8 +118,7 @@ def download_files(files: list[dict]) -> list[Path]:
     local_paths = []
     for f in files:
         url = f.get("url", "")
-        name = f.get("name", "file")
-        file_type = f.get("type", "")
+        name = re.split(r"[/\\]", str(f.get("name") or "file"))[-1] or "file"
         if not url:
             continue
         MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -102,7 +131,7 @@ def download_files(files: list[dict]) -> list[Path]:
         local_path = DOWNLOADS_DIR / local_name
         try:
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _opener(strict).open(req, timeout=30) as resp:
                 local_path.write_bytes(resp.read())
             local_paths.append(local_path)
             logger.info(f"Downloaded: {name} → {local_path} ({local_path.stat().st_size} bytes)")
@@ -111,7 +140,7 @@ def download_files(files: list[dict]) -> list[Path]:
     return local_paths
 
 
-def resolve_files(files: list[dict]) -> tuple[list[Path], list[Path]]:
+def resolve_files(files: list[dict], strict: bool = False) -> tuple[list[Path], list[Path]]:
     """첨부 파일들을 (전체 경로 목록, 정리 대상 임시 경로 목록)으로 변환한다.
 
     - `local_path`가 있고 실재하면: 맥미니에 이미 있는 파일(채팅→docs/uploaded 직행 업로드).
@@ -132,7 +161,7 @@ def resolve_files(files: list[dict]) -> tuple[list[Path], list[Path]]:
                 continue
             logger.warning(f"local_path missing on disk, falling back to URL: {lp}")
         remote_files.append(f)
-    downloaded = download_files(remote_files)
+    downloaded = download_files(remote_files, strict)
     return local_paths + downloaded, downloaded
 
 

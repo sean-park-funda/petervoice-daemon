@@ -20,6 +20,9 @@ const check = (name, ok, detail = "") => { console.log(ok ? "PASS" : "FAIL", nam
 const w = (f, d) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, d); };
 const freePort = () => new Promise((r) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 
+// where Claude keeps the conversations and the copies of edited files, the staff member's included
+const LOGS = [".claude/projects/-x-members-9-projects-mine", ".claude/file-history/1111", ".claude-seats/s1/projects/-x-members-9-projects-mine"];
+
 async function portal(name, withMembers) {
   const home = path.join(T, name), cfg = path.join(home, ".claude-daemon"), proj = path.join(cfg, "projects", "p1");
   const space = path.join(cfg, "members", "9", "projects", "mine");
@@ -35,6 +38,7 @@ async function portal(name, withMembers) {
     fs.mkdirSync(path.join(proj, "docs", "dest"));
     fs.symlinkSync(path.join(space, "docs"), path.join(proj, "docs", "dest", "sub"));
   }
+  for (const d of LOGS) w(path.join(home, d, "note.md"), `${SECRET} findme`);
   const port = await freePort();
   children.push(spawn(process.execPath, [PORTAL_JS, "--port", String(port), "--config-dir", cfg], {
     cwd: T, stdio: "ignore",
@@ -84,6 +88,20 @@ async function portal(name, withMembers) {
     const rs = await Promise.all([a.get("/api/docs", { dir }), a.get("/api/docs/search", { dir, q: "findme" })]);
     check(`listing and search skip it from ${path.basename(dir)}`, rs.every((r) => !r.text.includes("note.md") && !r.text.includes(SECRET)), rs.map((r) => r.text.slice(0, 200)).join(" | "));
   }
+  const home = path.dirname(a.cfg);
+  fs.symlinkSync(path.join(home, ".claude"), path.join(docs, "logs"));
+  for (const d of LOGS) {
+    const tries = [[path.join(home, d), "note.md"], [home, `${d}/note.md`], [path.join(home, d.replace(".claude", ".CLAUDE")), "note.md"], ...(d.startsWith(".claude/") ? [[docs, d.replace(".claude", "logs") + "/note.md"]] : [])];
+    const rs = await Promise.all(tries.flatMap(([dir, p]) => [a.get("/api/docs/read", { dir, path: p }), a.get("/api/docs/file", { dir, path: p }), a.get("/share", { dir, path: p }), a.get("/api/docs", { dir }), a.get("/api/docs/search", { dir, q: "findme" })]));
+    check(`conversations are not shown: ${d}`, rs.every((r) => !r.text.includes(SECRET) && !r.text.includes("note.md\"")), rs.map((r) => r.status + r.text.slice(0, 60)).join(" | "));
+  }
+  const took = await Promise.all([a.post("/api/docs/copy", { dir: home, filePath: ".claude/projects", targetDir: docs, targetPath: "t1" }), a.post("/api/docs/copy", { dir: home, filePath: ".claude-seats", targetDir: docs, targetPath: "t2" }),
+    a.post("/api/docs/move", { dir: home, filePath: ".claude", targetDir: docs, targetPath: "t3" })]);
+  check("conversations cannot be copied or moved out", took.every((r) => r.status >= 400) && !["t1", "t2", "t3"].some((n) => fs.existsSync(path.join(docs, n))), took.map((r) => r.status + r.text.slice(0, 60)).join(" | "));
+  fs.unlinkSync(path.join(docs, "logs"));
+  const open = await b.get("/api/docs/read", { dir: path.join(path.dirname(b.cfg), LOGS[0]), path: "note.md" });
+  check("a Mac without personal spaces still opens them", open.status === 200 && open.text.includes(SECRET), open.status + open.text);
+
   const graph = await a.get("/api/graph", { dir: a.space, type: "report" });
   check("graph report refused", !graph.text.includes(SECRET), graph.text);
 

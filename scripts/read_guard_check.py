@@ -84,7 +84,7 @@ for room in a.rooms:
     loaded = rg.load()
     if listed and not any(r in loaded["allow"] for r in [room, *rg._upper_rooms(room)]):
         print("  allow 표에 이 방의 줄이 없음 — 공통(*)과 자기 폴더만 열린다")
-    if rg._plan(loaded["private"], cwd, allow, listed)[3]:
+    if rg._plan(loaded["private"], rg._room(cwd), allow, listed)[3]:
         print("  자기 폴더가 없음 — 도는 폴더는 이름 목록만 보이고 파일을 만들 수 없다. scripts/room_folder.py 로 폴더를 준다")
     for p in loaded["private"]:
         full = os.path.expanduser(p)

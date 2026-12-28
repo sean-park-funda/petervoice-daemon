@@ -24,6 +24,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import daemon.globals as globals_
 from daemon.globals import DAEMON_DIR, logger
 
 # 환경변수 이름 → config.json 키. 값은 고객 배포 기본값(사내는 config.json 에서 더 조인다).
@@ -465,6 +466,7 @@ def build_claude_env(config: dict, account_config_dir: str | None = None) -> dic
     account_config_dir 를 안 주면 기본 계정 — 계정 자리(claude_seat)가 걸려 있으면 그 자리로 간다.
     """
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    env.update(globals_.member_env)   # 직원 개인 공간에서 본인이 등록한 비밀값(다른 데몬은 비어 있다)
     env["LANG"] = "en_US.UTF-8"
     add_sbin_path(env)
     env.update(limit_env(config))

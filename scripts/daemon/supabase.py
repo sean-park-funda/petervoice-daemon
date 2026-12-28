@@ -118,6 +118,8 @@ def _ensure_pretooluse_hook(directory: str):
     import json as _json
     claude_dir = os.path.join(directory, ".claude")
     settings_file = os.path.join(claude_dir, "settings.json")
+    if os.path.islink(claude_dir) or os.path.islink(settings_file):
+        return   # 그 폴더의 비서가 놓아둔 바로가기일 수 있다 — 다른 폴더의 파일을 고치지 않는다
     try:
         existing = {}
         if os.path.exists(settings_file):

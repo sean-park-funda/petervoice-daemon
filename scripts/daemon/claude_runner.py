@@ -203,11 +203,9 @@ def _load_wiki_index(project: str) -> str:
     project_dir = get_project_dir(project)
     if not project_dir:
         return ""
-    wiki_index = Path(project_dir) / "wiki" / "index.md"
-    if not wiki_index.exists():
-        return ""
     try:
-        content = wiki_index.read_text(encoding="utf-8").strip()
+        from daemon import read_guard
+        content = read_guard.read_own(project, project_dir, "wiki/index.md").strip()
         if not content:
             return ""
         return f"## 프로젝트 지식 인덱스 (자동 주입)\n\n{content}"
@@ -663,7 +661,8 @@ def _run_claude(
         _await_queued_since = 0.0    # result 뒤에도 안 읽힌 메시지가 있어 CLI 의 다음 턴을 기다리기 시작한 시각
 
         def _stop_note() -> str:
-            dirty = count_dirty_files(project_dir)
+            # 막힌 방의 폴더에서는 git 을 돌리지 않는다 — 그 방의 비서가 저장소 설정(core.fsmonitor)에 적어 둔 명령이 막이 밖에서 돈다
+            dirty = 0 if read_guard.guarded(project) else count_dirty_files(project_dir)
             note = "⏹ 작업이 중단되었습니다"
             if dirty:
                 note += f" — 커밋되지 않은 변경 {dirty}개 파일이 남아 있습니다"
@@ -1277,6 +1276,7 @@ def _run_claude(
                     "output_tokens": total_usage["output"],
                     "cache_read_tokens": total_usage["cache_read"],
                     "cache_write_tokens": total_usage["cache_write"],
+                    "msg_id": getattr(g.turn_tl, "msg_id", None),
                 })
             except Exception as e:
                 logger.warning(f"[{bot_name}] Usage report failed: {e}")
@@ -1495,6 +1495,7 @@ def _report_codex_usage(api_key: str, project: str, model: str | None, session_i
                 "output_tokens": tokens.get("output_tokens", 0),
                 "cache_read_tokens": tokens.get("cached_input_tokens", 0),
                 "cache_write_tokens": tokens.get("cache_write_input_tokens", 0),
+                "msg_id": getattr(g.turn_tl, "msg_id", None),
             })
         except Exception as e:
             logger.warning(f"[codex] token report failed: {e}")
@@ -1761,7 +1762,8 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
     bot_name = config.get("bot_name", "bot")
 
     # 지침은 프로젝트 폴더 AGENTS.md 에 쓰지 않는다(2026-11-23) — 예전 데몬이 남긴 블록은 걷어내고 stdin 으로 넣는다.
-    _stripped = _strip_agents_md_block(project_dir)
+    # 막힌 방의 폴더에는 데몬이 직접 쓰지 않는다 — 그 방의 비서가 놓아둔 바로가기를 따라가 다른 폴더의 파일을 고칠 수 있다
+    _stripped = "none" if read_guard.guarded(project) else _strip_agents_md_block(project_dir)
     if _stripped in ("stripped", "removed"):
         logger.info(f"[{bot_name}] Codex: daemon prompt block {_stripped} from {os.path.join(project_dir, 'AGENTS.md')}")
     feed_ctx, ctx_mode, ctx_hash = _codex_ctx_decision(

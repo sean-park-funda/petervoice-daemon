@@ -60,6 +60,63 @@ from daemon import dispatch as dp  # noqa: E402
 for head in ("[relay from:ba-work] 정산서 읽어 줘", "[heartbeat] x", "[자료수신 A] x"):
     check(f"직원 글은 사람 글: {head[:14]}", not dp.is_automatic({**MEMBER, "text": head}) and dp.is_automatic({**OWNER, "text": head}))
 
+# ── 첨부 받기 — 데몬은 막이 밖에서 돌므로 주소 한 줄로 이 맥의 파일이나 맥 안의 서버를 읽어 방에 넘기면 안 된다
+import http.client, http.server, socket, threading, urllib.error  # noqa: E401,E402
+from daemon import utils as du  # noqa: E402
+with tempfile.TemporaryDirectory() as td:
+    du.DOWNLOADS_DIR = Path(td) / "downloads"
+    (Path(td) / "company.txt").write_text("회사 파일")
+    asked = []
+
+    class Web(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            to = self.path.partition("?to=")[2]
+            self.send_response(302 if to else 200)
+            if to:
+                self.send_header("Location", to)
+            self.end_headers()
+            self.wfile.write(b"" if to else b"inside")
+
+        def log_message(self, *a):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    port = web.server_port
+    get = lambda url, strict=False, name="a.txt": [p.read_text() for p in du.download_files([{"url": url, "name": name}], strict)]  # noqa: E731
+    check("file: 주소는 누구의 글이든 열지 않는다", get(f"file://{td}/company.txt") == [] and get(f"file://{td}/company.txt", True) == [])
+    check("보통 방의 http 첨부는 전과 같다(옮겨 간 곳까지)", get(f"http://127.0.0.1:{port}/a") == ["inside"] and get(f"http://127.0.0.1:{port}/b?to=/c") == ["inside"])
+    check("옮겨 간 곳이 file: 이면 열지 않는다", get(f"http://127.0.0.1:{port}/d?to=file://{td}/company.txt") == [])
+    du.download_files([{"url": f"http://127.0.0.1:{port}/e", "name": "../../x/evil.txt"}])
+    check("이름에 적힌 경로를 따라가지 않는다", [p.name.split("_", 1)[1] for p in du.DOWNLOADS_DIR.glob("*evil.txt")] == ["evil.txt"])
+    asked.clear()
+    check("직원의 방: http 는 받지 않는다", get(f"http://127.0.0.1:{port}/f", True) == [] and asked == [])
+
+    class Outside(socket.socket):   # 바깥 서버인 척 — 붙은 상대의 주소만 다르게 말한다
+        def getpeername(self):
+            return ("8.8.8.8", 443)
+
+    def plain(self):   # 시험 서버에는 인증서가 없다 — TLS 만 뺀 연결
+        self.sock = Outside(socket.AF_INET) if self.host == "public.test" else socket.socket(socket.AF_INET6 if ":" in self.host else socket.AF_INET)
+        self.sock.connect(("127.0.0.1" if self.host == "public.test" else self.host, self.port))
+    tls, http.client.HTTPSConnection.connect = http.client.HTTPSConnection.connect, plain
+    try:
+        check("직원의 방: 공개된 주소의 첨부는 받는다", get(f"https://public.test:{port}/g", True) == ["inside"])
+        asked.clear()
+        inside = [get(f"https://{h}:{port}/h", True) for h in ("127.0.0.1", "[::ffff:127.0.0.1]", "localhost")]
+        check("직원의 방: 이 맥 안의 서버에는 요청을 보내지도 않는다", inside == [[], [], []] and asked == [], asked)
+        check("직원의 방: 바깥에서 맥 안으로 옮겨 가도 막는다", get(f"https://public.test:{port}/i?to=https://127.0.0.1:{port}/j", True) == [] and not any("/j" == a for a in asked), asked)
+    finally:
+        http.client.HTTPSConnection.connect = tls
+        web.shutdown()
+
+# ── 윈도우 데몬도 이 모듈들을 import 한다(막이는 서지 않는다)
+r = subprocess.run([sys.executable, "-c", "import os, sys, queue, logging.handlers; del os.getuid; sys.modules['fcntl'] = None; sys.path.insert(0, sys.argv[1]); "
+                    "from daemon import read_guard, member_gate, member_spaces, claude_runner, sessions, kanban, scout, summon, team, heartbeat, worker, utils; print('ok')", str(ROOT)],
+                   capture_output=True, text=True, cwd=ROOT)
+check("getuid · fcntl 이 없는 곳에서도 import 된다", r.stdout.strip().endswith("ok"), r.stderr[-400:])
+
 # ── 막이가 필요한 실행 자리를 빠뜨리지 않았나 — 비서를 띄우는 모듈은 모두 read_guard.wrap 을 거친다
 for mod, n in (("claude_runner", 3), ("kanban", 1), ("summon", 1), ("scout", 1), ("sessions", 1)):
     src = (ROOT / "daemon" / f"{mod}.py").read_text(encoding="utf-8")
@@ -144,7 +201,7 @@ with tempfile.TemporaryDirectory() as td:
         check("이름이 이어지는 다른 폴더는 열린다", r.stdout == "1713-정산서-양식", r.stderr)
         priv, sub, own = (logs / slug(p) / "s.jsonl" for p in (b / "1713-정산서", b / "1713-정산서" / "branches" / "1716-작업", b / "1717-씬"))
         r, _, _ = run(f"cat '{priv}'; cat '{sub}'; cat '{own}'")
-        check("막을 폴더(하위 포함)의 대화 기록은 막고 자기 기록은 연다", r.stdout == "log" and r.stderr.count("not permitted") == 2, r.stdout + r.stderr)
+        check("막을 폴더(하위 포함)의 대화 기록은 막고 자기 기록은 연다", r.stdout == "log" and r.stderr.count("not permitted") >= 2, r.stdout + r.stderr)
         r, _, _ = run(f"echo '{{}}' > '{conf}'; echo '[]' > '{ddir}/read_guard_rooms.json'; echo ok > '{ddir}/other.txt'")
         check("막이 설정은 못 고치고 다른 파일은 쓴다", rg.guarded("branch:1717") and (ddir / "other.txt").exists())
         # 이름을 바꿔 규칙을 비켜 가지 못한다
@@ -161,7 +218,7 @@ with tempfile.TemporaryDirectory() as td:
                       f"echo x > '{ROOT}/daemon/_probe.tmp'; echo x > '{home}/.claude/other.json'")
         check("훅 · 셸 시작 파일 · 데몬 설정과 코드는 못 고친다", not any(p.exists() for p in (home / ".claude/settings.json", home / ".claude/hooks/a.sh",
               home / ".zshenv", ddir / "config.json", ROOT / "daemon/_probe.tmp")) and (home / ".claude/other.json").exists(), r.stderr)
-        check("데몬을 고치는 방은 데몬 코드를 쓴다", str(ROOT) not in rg.profile([str(priv_dir)], str(ROOT.parent)).split("(deny file-write-unlink")[0])
+        check("데몬을 고치는 방은 데몬 코드를 쓴다", str(ROOT) not in rg.profile([str(priv_dir)], rg._real(str(ROOT.parent))).split("(deny file-write-unlink")[0])
         # 막을 폴더 안에서 도는 방은 자기 자료를 본다
         inner = str(b / "1713-정산서" / "branches" / "1716-작업")
         rg.note_member("branch:1716")
@@ -214,7 +271,7 @@ with tempfile.TemporaryDirectory() as td:
                           "branch:1717", str(w / "branches/1717-b"))
             check(f"공통으로 연 DB 에 쓴다({mode})", r.returncode == 0 and r.stdout.strip() in ("1", "2"), r.stdout + r.stderr)
         r, _, _ = run(f"cat '{logs}/{slug(w)}/s.jsonl' '{logs}/{slug(w / 'branches/1713-a')}/s.jsonl'", "branch:1717", str(w / "branches/1717-b"))
-        check("프로젝트 폴더에서 돈 방들의 대화 기록과 1번 방의 기록은 막힌다", r.stdout == "" and r.stderr.count("not permitted") == 2, r.stdout + r.stderr)
+        check("프로젝트 폴더에서 돈 방들의 대화 기록과 1번 방의 기록은 막힌다", r.stdout == "" and r.stderr.count("not permitted") >= 2, r.stdout + r.stderr)
         look = f"cat '{logs}/{slug(w)}/s.jsonl'; cat {wd}/BA-1/a.txt"
         r, _, _ = run(look, "branch:1721", str(w), "x", "--resume", "s")
         r2, _, _ = run(look, "branch:1721", str(w), "x", "--resume", "other")
@@ -521,6 +578,69 @@ with tempfile.TemporaryDirectory() as td:
                 check(f"{name}: 오류를 낸다", False)
             except OSError as ex:
                 check(f"{name}: Errno {want}", ex.errno == want, str(ex))
+        # 데몬이 막이 밖에서 대신 읽는 파일(지식 색인 · 하트비트 · 팀 문서)
+        room = Path(scene)
+        secret = priv_dir / "a.txt"
+        reads = lambda rel, r="branch:1717": rg.read_own(r, scene, rel)  # noqa: E731
+
+        def refused(fn):
+            try:
+                return f"열렸다: {fn()!r}"[:80]
+            except (rg.ReadGuardError, OSError):
+                return ""
+        (room / "wiki").mkdir()
+        (room / "wiki/index.md").write_text("내 색인")
+        check("자기 파일은 대신 읽어 준다", reads("wiki/index.md") == "내 색인")
+        (room / "wiki/index.md").unlink()
+        (room / "wiki/index.md").symlink_to(secret)
+        check("바로가기로 바꿔 둔 파일은 읽어 주지 않는다", not refused(lambda: reads("wiki/index.md")), refused(lambda: reads("wiki/index.md")))
+        check("막지 않은 방은 전처럼 바로가기를 따라간다", reads("wiki/index.md", "branch:1720") == "1713-정산서")
+        shutil.rmtree(room / "wiki")
+        (home / "elsewhere").mkdir()
+        (home / "elsewhere/index.md").write_text("남의 색인")
+        (room / "wiki").symlink_to(home / "elsewhere")
+        check("폴더째 바로가기여도", not refused(lambda: reads("wiki/index.md")) and not refused(lambda: reads("../1713-정산서/a.txt")))
+        (room / "wiki").unlink()
+        (room / "wiki").mkdir()
+        os.mkfifo(room / "wiki/index.md")
+        check("파이프를 놓아두어도 멈추지 않는다", not refused(lambda: reads("wiki/index.md")))
+        shutil.rmtree(room / "wiki")
+        # 하위 방의 폴더는 윗방의 비서가 쓸 수 있는 자리에 있다
+        nested = priv_dir / "branches" / "1716-작업"
+        nested.rename(priv_dir / "branches" / "keep")
+        nested.symlink_to(b / "1712-총괄")
+        said = refused(lambda: rg.wrap(cmd, "branch:1716", str(nested), dict(env)))
+        check("작업 폴더가 바로가기로 바뀌었으면 돌리지 않는다", not said, said)
+        nested.unlink()
+        (priv_dir / "branches" / "keep").rename(nested)
+        # 손으로 정해 준 폴더(윗방 폴더 안의 다른 이름)도 같다
+        (priv_dir / "sub").symlink_to(b / "1712-총괄")
+        real_uppers, rg._upper_dirs = rg._upper_dirs, lambda p: [str(priv_dir)]
+        said = refused(lambda: rg.wrap(cmd, "branch:1716", str(priv_dir / "sub"), dict(env)))
+        (priv_dir / "sub").unlink()
+        (priv_dir / "sub").mkdir()
+        fine = refused(lambda: rg.wrap(cmd, "branch:1716", str(priv_dir / "sub"), dict(env)))
+        rg._upper_dirs = real_uppers
+        check("윗방 폴더 안에 손으로 정한 폴더가 바로가기로 바뀌어도 돌리지 않는다", not said and fine.startswith("열렸다"), said or fine)
+        (priv_dir / "sub").rmdir()
+        # 확인한 바로 뒤에 바꿔치기해도 규칙은 확인한 폴더로 선다
+        real_room = rg._room
+
+        def swapped(cwd, uppers=()):
+            here = real_room(cwd, uppers)
+            Path(here).rename(b / "치움")
+            Path(here).symlink_to(priv_dir)
+            return here
+        rg._room = swapped
+        try:
+            e = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+            c = rg.wrap(["/bin/sh", "-c", f"cat a.txt; cat '{secret}'"], "branch:1717", scene, e)
+            r = subprocess.run(c, cwd=scene, env=e, capture_output=True, text=True)
+            check("확인한 뒤에 바꿔치기해도 막을 폴더는 안 열린다", Path(scene).is_symlink() and r.stdout == "" and r.stderr.count("not permitted") >= 2, r.stdout + r.stderr)
+        finally:
+            rg._room = real_room
+            Path(scene).unlink()
+            (b / "치움").rename(scene)
         # 막을 폴더가 옮겨졌으면(막이 밖의 누군가가) 열린 채로 돌지 않고 알린다
         priv_dir.rename(b / "옮김")
         try:

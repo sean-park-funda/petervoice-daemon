@@ -12,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from daemon import read_guard
 from daemon.globals import config, logger
 from daemon.api import api_request
 from daemon.sessions import team_session_key
@@ -195,14 +196,12 @@ def _load_knowledge_docs(member: dict, project: str) -> str:
         if not project_dir:
             return ""
         for doc_path in docs[:5]:
-            full_path = Path(project_dir) / doc_path
-            if full_path.exists():
-                try:
-                    content = full_path.read_text(encoding="utf-8").strip()
-                    if content and len(content) < 3000:
-                        sections.append(f"### {doc_path}\n{content}")
-                except Exception:
-                    continue
+            try:
+                content = read_guard.read_own(project, project_dir, doc_path).strip()
+                if content and len(content) < 3000:
+                    sections.append(f"### {doc_path}\n{content}")
+            except Exception:
+                continue
     if not sections:
         return ""
     return "## 공유 참조 문서 (읽기 전용)\n\n" + "\n\n".join(sections)
@@ -220,7 +219,7 @@ def _load_member_memory(member_key: str, project: str) -> str:
     sections = []
     for md_file in sorted(memory_dir.glob("*.md")):
         try:
-            content = md_file.read_text(encoding="utf-8").strip()
+            content = read_guard.read_own(project, project_dir, str(md_file.relative_to(project_dir))).strip()
             if content:
                 sections.append(content)
         except Exception:
@@ -245,7 +244,7 @@ def _load_member_expertise(member_key: str, project: str) -> str:
     sections = []
     for md in sorted(expertise_dir.glob("*.md")):
         try:
-            content = md.read_text(encoding="utf-8").strip()
+            content = read_guard.read_own(project, project_dir, str(md.relative_to(project_dir))).strip()
             if content and len(content) < 3000:
                 sections.append(content)
         except Exception:
@@ -683,7 +682,7 @@ def run_lead_learning_round(
         return
 
     project_dir = get_project_dir(_team_proj)
-    if not project_dir:
+    if not project_dir or read_guard.guarded(_team_proj):   # 막힌 방의 폴더에는 데몬이 직접 쓰지 않는다
         return
 
     saved = []
@@ -718,7 +717,7 @@ def run_lead_learning_round(
 
 def _update_graphify(project: str):
     project_dir = get_project_dir(project)
-    if not project_dir:
+    if not project_dir or read_guard.guarded(project):   # 막이 밖에서 그 방의 폴더를 통째로 읽는 일이다
         return
     try:
         env = {**os.environ, "PATH": f"/Users/sean/.local/bin:{os.environ.get('PATH', '')}"}

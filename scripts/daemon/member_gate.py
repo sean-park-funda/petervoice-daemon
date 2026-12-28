@@ -36,6 +36,15 @@ def is_company_member(msg: dict) -> bool:
     return isinstance(meta, dict) and meta.get(ROLE_KEY) == "member" and msg.get("subtype") != "external"
 
 
+def strict_files(msg: dict, project: str) -> bool:
+    """이 글의 첨부를 공개된 주소에서만 받을 것인가 — 직원이 쓴 글이거나 직원이 들어와 있는 방. 내려받는 것은 막이 밖에서 도는 데몬이다."""
+    from daemon import globals as g, read_guard
+    try:
+        return g.MEMBER_SPACE or is_company_member(msg) or read_guard.guarded(project)
+    except (read_guard.ReadGuardError, OSError):
+        return True
+
+
 STAFF_SEEN = "staff_seen"   # 홈포탈도 이 이름을 읽는다(home-portal.js isolateHtml)
 
 
