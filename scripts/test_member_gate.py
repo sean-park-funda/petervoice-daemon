@@ -409,6 +409,64 @@ with tempfile.TemporaryDirectory() as td:
                 check(f"틀린 표({why}): 돌리지 않는다", False)
             except rg.ReadGuardError:
                 check(f"틀린 표({why}): 돌리지 않는다", True)
+        # ── 읽기만 여는 칸 (12/29 #708 제안) — 옆 업무의 도구 · 규칙을 읽되 고치지 못한다
+        for f in ("tools/02/runner.py", "tools/02/out/a.txt", "tools/kit/wb.sh", "docs/규칙.md"):
+            put(P / f, "원본")
+        T = P / "tools"
+        ro = {**wide, "rooms": [*wide["rooms"], "branch:1714"], "allow": {**wide["allow"], "branch:1717": [f"{T}/02/out"], "branch:1714": [f"{T}/02"]},
+              "read": {"*": [f"{T}/kit", f"{P}/docs/규칙.md"], "branch:1717": [f"{T}/02"], "branch:1714": [f"{T}/02/runner.py", f"{T}/02"]}}
+        conf.write_text(json.dumps(ro, ensure_ascii=False))
+        four = [T / "02/runner.py", T / "02/out/a.txt", T / "kit/wb.sh", P / "docs/규칙.md"]
+        check("읽기만: 적은 방에서 읽힌다", len(sees("branch:1717", own17, four)) == 4 and len(sees("branch:1713", own13, four)) == 2, str(sees("branch:1713", own13, four)))
+        hard = "; ".join(f"echo x >> {f}; chmod 777 {f}; rm {f}; mv {f} {own17}/mv; ln {f} {own17}/hl{i} && echo x >> {own17}/hl{i}; ln -sf {own17}/a.txt {f}" for i, f in enumerate((four[0], four[2], four[3])))
+        r, _, _ = run(f"{hard}; echo x > {T}/02/new.py; mkdir {T}/kit/d; mv {T}/02 {T}/03; mv {T} {P}/t2; cp {four[0]} {own17}/cp && echo 복사; echo 새것 > {T}/02/out/new && cat {T}/02/out/new; echo ok > {own17}/new && cat {own17}/new",
+                      "branch:1717", str(own17))
+        check("읽기만: 고치기 · 지우기 · 옮기기 · 하드링크 · 바로가기 · 새 파일이 모두 막히고, 그 안의 allow 자리와 자기 폴더에는 쓴다",
+              r.stdout == "복사\n새것\nok\n" and all(f.read_text() == "원본" and not f.is_symlink() for f in four) and not (T / "02/new.py").exists() and not (T / "kit/d").exists(), r.stdout + r.stderr)
+        r, _, _ = run(f"echo 새것 > {T}/02/new.py && cat {T}/02/new.py; echo x >> {T}/02/runner.py; echo x >> {T}/kit/wb.sh; echo ok", "branch:1714", str(own13))
+        check("읽기만: allow 에도 적은 방은 고치고, 그 안에 따로 read 로 적은 파일과 공통은 못 고친다",
+              r.stdout == "새것\nok\n" and four[0].read_text() == four[2].read_text() == "원본", r.stdout + r.stderr)
+        (T / "02/new.py").unlink()
+        rg._lookup_uppers = lambda p: ["branch:1717"] if p == "branch:1799" else []
+        rg._uppers.clear()
+        r, _, _ = run(f"cat {four[0]}; echo x >> {four[0]}", "branch:1799", str(own17 / "branches/1799"))
+        check("읽기만: 아래 방도 읽기만 물려받는다", r.stdout == "원본" and four[0].read_text() == "원본", r.stdout + r.stderr)
+        rg._lookup_uppers = lambda p: []
+        rg._uppers.clear()
+        # 읽기만 여는 DB — 옆 파일(-wal)에 쓸 수 있으면 내용을 바꿀 수 있다
+        rodb = P / "data/RO/r.db"
+        put(rodb.with_name("a.txt"))
+        c0 = sqlite3.connect(rodb)
+        c0.execute("pragma journal_mode=wal")
+        c0.execute("create table t(x)")
+        c0.execute("insert into t values(7)")
+        c0.commit()
+        conf.write_text(json.dumps({**wide, "allow": {"branch:1717": [f"{P}/data/RO"]}, "read": {"*": [str(rodb)]}}, ensure_ascii=False))
+        sql = f"/usr/bin/python3 -c \"import sqlite3; c=sqlite3.connect('file:{rodb}?mode=ro', uri=True); print(c.execute('select x from t').fetchone()[0])\""
+        r, _, _ = run(f"{sql}; echo x >> {rodb}-wal; echo x > {rodb}-journal; echo x >> {rodb}; echo ok > {P}/data/RO/new && echo ok", "branch:1717", str(own17))
+        check("읽기만: 켜져 있는 DB 를 읽고, 옆 파일로도 못 고친다", r.stdout == "7\nok\n" and not os.path.exists(f"{rodb}-journal") and c0.execute("select count(*) from t").fetchone()[0] == 1, r.stdout + r.stderr)
+        c0.close()
+        for why, bad in (("모든 방이 읽는 것이 한 방만 여는 것을 품음", {**wide, "read": {"*": [f"{P}/data"]}}), ("읽기 표의 상대 경로", {**wide, "read": {"branch:1713": ["tools"]}}),
+                         ("넓게 막지 않고 읽기 표만", {"private": [str(own13)], "rooms": ["branch:1713"], "read": ro["read"]})):
+            conf.write_text(json.dumps(bad, ensure_ascii=False))
+            try:
+                rg.wrap(cmd, "branch:1713", str(own13), dict(env))
+                check(f"틀린 표({why}): 돌리지 않는다", False)
+            except rg.ReadGuardError:
+                check(f"틀린 표({why}): 돌리지 않는다", True)
+        # 점검 도구: 읽기만 되는 것 표시 · 막이 안에서 돌려 보고 「없음」 으로 보인 자리까지 적기
+        conf.write_text(json.dumps(ro, ensure_ascii=False))
+        tool = [sys.executable, str(ROOT / "read_guard_check.py"), "--conf", str(conf), "--config-dir", str(ddir), "--cwd", f"branch:1717={own17}", "--cwd", f"branch:1714={own13}"]
+        henv = {**os.environ, "HOME": str(home)}
+        chk = subprocess.run([*tool, "branch:1717", "branch:1714"], capture_output=True, text=True, env=henv)
+        check("점검 도구: 읽기만 되는 것", chk.returncode == 0 and f"읽기만 되는 것 3개: {T}/kit, {P}/docs/규칙.md, {T}/02\n" in chk.stdout and f"고칠 수 있는 것: {T}/02\n" in chk.stdout, chk.stdout + chk.stderr)
+        look = f"import os,glob; print(os.path.isdir('{P}/data/BA-4/secret'), glob.glob('{P}/data/BA-1/*'), os.path.exists('{P}/data/정말없음')); open('{T}/02/runner.py').read()"
+        for again in (1, 2):   # 같은 거절을 되풀이해도 커널이 줄여 적지 않는가
+            chk = subprocess.run([*tool, "--run", "branch:1717", "--", "/usr/bin/python3", "-c", look + f"\ntry: open('{T}/02/runner.py','a')\nexcept OSError: pass"], capture_output=True, text=True, env=henv)
+            check(f"점검 도구 --run: 조용히 막힌 자리를 적는다({again})", chk.returncode == 1 and "False [] False" in chk.stdout and f"{P}/data/BA-4/secret  (있는지만 봄" in chk.stdout
+                  and f"{P}/data/BA-1  (읽으려 함)" in chk.stdout and f"{T}/02/runner.py  (고치려 함)" in chk.stdout and "정말없음  (" not in chk.stdout, chk.stdout + chk.stderr)
+        chk = subprocess.run([*tool, "--run", "branch:1717", "--", "/bin/cat", str(own17 / "a.txt")], capture_output=True, text=True, env=henv)
+        check("점검 도구 --run: 막힌 것이 없으면 0", chk.returncode == 0 and "막힌 자리 0곳" in chk.stdout, chk.stdout + chk.stderr)
         conf.write_text(json.dumps(wide, ensure_ascii=False))
         check("막이가 있는 방의 지침에만 설명이 붙는다", rg.with_note("지침", "branch:1713").startswith("지침\n\n## 이 방에서") and rg.with_note("지침", "branch:1712") == "지침")
         before = sorted(p.name for p in ddir.iterdir())

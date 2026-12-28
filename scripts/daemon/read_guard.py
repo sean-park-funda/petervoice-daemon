@@ -12,8 +12,10 @@
       "wide": true,                           넓게 막기(선택) — 막을 폴더를 적지 않아도 된다. 아래 설명
       "allow": { "*": ["/…/공통기준서.md"],   넓게 막을 때 모든 방이 여는 폴더 · 파일
                  "branch:1713": ["/…/workbench-data/BA-1"] },   그 방과 아래 방 · 카드만 여는 폴더 · 파일
+      "read": { "*": ["/…/runner-kit"] },     allow 와 같은 모양인데 읽기만 연다 — 옆 업무의 도구 · 규칙처럼 고치면 안 되는 것
       "browser_rooms": ["branch:1715"] }      회사 계정으로 로그인된 공유 브라우저를 쓰는 방(선택) — 안 적은 방은 자기 브라우저를 띄운다
-켜기 전에 `python3 scripts/read_guard_check.py` 로 방마다 무엇이 열리고 막히는지 실제로 열어 보고 확인한다.
+켜기 전에 `python3 scripts/read_guard_check.py` 로 방마다 무엇이 열리고 막히는지 실제로 열어 보고 확인한다. 방의 도구는 `--run` 으로 돌려 본다 —
+닫힌 폴더는 오류가 아니라 「없음」 으로 보여서(isdir · exists · glob) 도구가 멈추지 않고 틀린 답을 낸다(2026-12-29 #708 실측).
 직원이 한 번이라도 글을 쓴 방은 저절로 막이에 들어가 계속 남는다(read_guard_rooms.json) — 직원이 「매시간 읽어서 올려 줘」 를
 걸어 두면 그 하트비트에는 직원 표시가 없기 때문이다. 그 방 아래의 방과 카드도 같이 들어간다(직원이 비서에게 만들게 할 수 있다).
 
@@ -95,7 +97,7 @@ def _members_dir() -> Path | None:
 def load() -> dict | None:
     """설정. 파일이 없으면 None(꺼짐). 있는데 못 읽으면 예외 — 조용히 열린 채로 돌지 않는다."""
     if _member_space():
-        return {"private": [], "open_rooms": set(), "rooms": set(), "allow": {}, "wide": True, "browser_rooms": set()}
+        return {"private": [], "open_rooms": set(), "rooms": set(), "allow": {}, "read": {}, "wide": True, "browser_rooms": set()}
     path = _conf_path()
     if not path.exists():
         return None
@@ -105,14 +107,14 @@ def load() -> dict | None:
         private = data.get("private", []) if wide else data["private"]
         if not isinstance(private, list) or not all(isinstance(p, str) and p.strip() for p in private):
             raise ValueError("private 는 폴더 · 파일 목록이어야 합니다")
-        allow = data.get("allow") or {}
-        if not isinstance(allow, dict):
-            raise ValueError("allow 는 방 → 폴더 목록이어야 합니다")
-        if (allow or "private_logs" in data) and not wide:
-            raise ValueError('allow 는 "wide": true 와 같이 씁니다. private_logs 는 없어졌습니다')
-        for row in allow.values():
+        allow, read = data.get("allow") or {}, data.get("read") or {}
+        if not isinstance(allow, dict) or not isinstance(read, dict):
+            raise ValueError("allow · read 는 방 → 폴더 목록이어야 합니다")
+        if (allow or read or "private_logs" in data) and not wide:
+            raise ValueError('allow · read 는 "wide": true 와 같이 씁니다. private_logs 는 없어졌습니다')
+        for row in [*allow.values(), *read.values()]:
             if not isinstance(row, list) or not all(isinstance(p, str) and os.path.isabs(os.path.expanduser(p)) for p in row):
-                raise ValueError("allow 에는 전체 경로만 적습니다")
+                raise ValueError("allow · read 에는 전체 경로만 적습니다")
     except Exception as e:
         raise ReadGuardError(f"읽기 막이 설정을 읽지 못했습니다 ({path.name}: {e})") from e
     return {
@@ -120,6 +122,7 @@ def load() -> dict | None:
         "open_rooms": {str(r) for r in data.get("open_rooms") or []},
         "rooms": {str(r) for r in data.get("rooms") or []},
         "allow": allow,
+        "read": read,
         "wide": wide,
         "browser_rooms": {str(r) for r in data.get("browser_rooms") or []},
     }
@@ -153,7 +156,8 @@ def note_member(project: str) -> bool:
 
 
 NOTE = """## 이 방에서 열리지 않는 자료
-이 방은 개인정보 보호를 위해 다른 방의 자료 폴더가 닫혀 있다. 파일을 열 때 `Operation not permitted` · `EPERM` 이 나면 고장이 아니라 닫힌 자료다.
+이 방은 개인정보 보호를 위해 다른 방의 자료 폴더가 닫혀 있다. 파일을 열거나 고칠 때 `Operation not permitted` · `EPERM` 이 나면 고장이 아니라 닫힌(또는 읽기만 되는) 자료다.
+- 닫힌 자리는 오류 없이 「없음」 으로 보이기도 한다(`exists` · `isdir` · `glob` · `test -e` 가 거짓이나 빈 목록을 준다). 도구가 다른 폴더의 파일이 없다고 하면 `stat <경로>` 로 본다 — `Operation not permitted` 면 「없습니다」 가 아니라 「이 방에서는 확인할 수 없습니다」 라고 답하고, 그 결과로 기록을 고치지 않는다.
 - 맥의 권한 설정을 켜 달라고 하지 말고, 다른 길(복사 · 다른 프로그램 · 다른 방의 비서에게 부탁)로 열려고 하지 않는다. 「이 방에서는 열 수 없는 자료입니다. 필요하면 회사 관리자에게 말해 주세요」 라고 답한다.
 - 폴더 전체를 찾다가 이 오류가 섞이면 열린 자리의 결과만으로 답하고, 닫힌 자리는 보지 못했다고 말한다.
 - 피터보이스 API 열쇠는 `~/.claude-daemon/config.json` 이 아니라 환경변수 `PV_API_KEY`(주소는 `PV_API_URL`)다. 스킬이나 스크립트가 config.json 을 읽으라고 하면 이 둘로 바꿔 쓴다.
@@ -392,11 +396,21 @@ def _slug(path: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", path)
 
 
-def allowed(conf: dict, project: str) -> tuple[list[str], bool]:
-    """(이 방이 열 수 있다고 적힌 폴더 · 파일, 표를 쓰는 회사인가). 윗방의 줄을 물려받는다. 표를 쓰면 줄이 없는 방은 공통(*)만 열린다."""
-    table = conf["allow"]
+def _rows(table: dict, project: str) -> list[str]:
+    """표에서 이 방에 해당하는 줄 — 공통(*) · 자기 줄 · 윗방의 줄."""
     rows = [table[r] for r in [project, *_upper_rooms(project)] if r in table] if table else []
-    return [p for row in [table.get("*", []), *rows] for p in row if not _linked(p)], conf["wide"]
+    return [p for row in [table.get("*", []), *rows] for p in row if not _linked(p)]
+
+
+def allowed(conf: dict, project: str) -> tuple[list[str], bool]:
+    """(이 방이 열 수 있다고 적힌 폴더 · 파일 — 읽기만 되는 것까지, 표를 쓰는 회사인가). 표를 쓰면 줄이 없는 방은 공통(*)만 열린다."""
+    return _rows(conf["allow"], project) + _rows(conf["read"], project), conf["wide"]
+
+
+def read_only(conf: dict, project: str) -> list[str]:
+    """allowed 가운데 읽기만 되는 것. 같은 자리가 allow 에도 있으면 고칠 수 있는 것이다(공통은 읽기만, 그 업무의 방은 쓰기)."""
+    write = {_real(p) for p in _rows(conf["allow"], project)}
+    return [p for p in _rows(conf["read"], project) if _real(p) not in write]
 
 
 def _linked(path: str) -> bool:
@@ -485,9 +499,12 @@ def _plan(private: list[str], here: str, allow: list[str], listed: bool) -> tupl
 
 def profile(private: list[str], here: str, config_dir: str | None = None, allow: list[str] = (), listed: bool = False,
             wide: bool = False, env_path: str = "", needs: list[str] = (), engine: str = "claude",
-            sid: str = "", table: list[str] = (), ports: list[int] = (), project: str = "") -> str:
-    """막이 규칙. 뒤에 온 규칙이 이긴다 — 닫고, 표에 적힌 것을 다시 열고, 고치면 안 되는 것을 잠근다."""
+            sid: str = "", table: list[str] = (), ports: list[int] = (), project: str = "", read: list[str] = ()) -> str:
+    """막이 규칙. 뒤에 온 규칙이 이긴다 — 닫고, 표에 적힌 것을 다시 열고, 고치면 안 되는 것을 잠근다. read 는 allow 가운데 읽기만 여는 것."""
     closed, opened, log_folders, shared = _plan(private, here, list(allow), listed)
+    frozen = set(map(_real, read)) - ({here} if not shared else set())   # 자기 폴더는 늘 쓴다
+    writable = [p for p in opened if p not in frozen]
+    frozen &= set(opened)
     out = ["(version 1)", "(allow default)"]
     shut, keep = _wide(here, env_path) if wide else ([], [])
     links = []
@@ -502,7 +519,7 @@ def profile(private: list[str], here: str, config_dir: str | None = None, allow:
     # 더 깊은 경로의 규칙이 이긴다 — 연 폴더 안의 막을 폴더는 막히고, 막은 폴더 안의 연 폴더는 열린다
     layers = [(p, "(allow file-read*") for p in keep] + [(f"{_real(str(Path.home()))}/Library/{n}", "(deny file-read* file-write*") for n in [*LIBRARY_SHUT, *(MEMBER_LIBRARY_SHUT if _member_space() else ())] if wide] + \
              [(p, "(deny file-read* file-write*") for p in closed] + \
-             [(p, "(allow file-read* file-write*") for p in opened]
+             [(p, "(allow file-read* file-write*") for p in writable] + [(p, verb) for p in frozen for verb in ("(deny file-write*", "(allow file-read*")]
     for p, verb in sorted(layers, key=lambda x: (x[0].count("/"), x[1].startswith("(allow file-read* file"), x[0])):
         out.append(f"{verb} (subpath {_q(p)}))")
     shut_at = [*closed, *([_real(str(Path.home())), _real(str(_dir())), "/Volumes", "/Users/Shared"] if wide else [])]
@@ -516,9 +533,10 @@ def profile(private: list[str], here: str, config_dir: str | None = None, allow:
     reopened = [a for a in [*opened, *keep, *needs, *([here] if shared else [])] if any(_inside(a, f) for f in shut_at)]
     if reopened:
         # SQLite 는 DB 옆에 임시 파일을 만든다
-        beside = [f"  (literal {_q(a + end)})" for a in opened if not os.path.isdir(a) for end in ("-wal", "-shm", "-journal")]
-        if beside:
-            out += ["(allow file-read* file-write*", *beside, ")"]
+        # (읽기만 여는 DB 는 옆 파일도 읽기만 — 거기에 쓸 수 있으면 DB 의 내용을 바꿀 수 있다)
+        for files, verbs in ((writable, ["(allow file-read* file-write*"]), (sorted(frozen), ["(deny file-write*", "(allow file-read*"])):
+            beside = [f"  (literal {_q(a + end)})" for a in files if not os.path.isdir(a) for end in ("-wal", "-shm", "-journal")]
+            out += [line for verb in verbs for line in (verb, *beside, ")")] if beside else []
         # 거기까지 가는 길의 폴더는 「있다」만 보인다(목록은 닫힌 채) — 도구들이 실제 경로를 확인할 때 필요하다
         steps = {up for a in reopened for up in _self_and_uppers(a)[1:] if any(_inside(up, f) for f in shut_at)}
         if steps:
@@ -746,9 +764,10 @@ def prepare(project: str, cwd: str, config_dir: str | None = None, cmd: list = (
         if exe:
             env_path = ":".join([env_path or "", os.path.dirname(exe), os.path.dirname(os.path.realpath(exe))])
     # 모든 방에 여는 것이 막을 폴더나 어느 방만 여는 것을 품고 있으면 표가 뜻하는 것과 다르게 열린다
-    only = [p for room, row in conf["allow"].items() if room != "*" for p in row]
+    table = [(room, p) for t in (conf["allow"], conf["read"]) for room, row in t.items() for p in row]
+    only = [p for room, p in table if room != "*"]
     whole = [f for f in map(_real, [*private, *only]) if any(_inside(f, _real(a)) and (f != _real(a) or f in map(_real, private))
-                                                           for a in conf["allow"].get("*", []))]
+                                                           for room, a in table if room == "*")]
     if whole:
         raise ReadGuardError(f"모든 방에 여는 목록이 막을 폴더를 통째로 엽니다 ({os.path.basename(whole[0])})")
     # 규칙은 경로로 적힌다 — 폴더가 옮겨졌으면 새 자리는 열려 있다는 뜻이므로 돌리지 않고 알린다
@@ -762,7 +781,7 @@ def prepare(project: str, cwd: str, config_dir: str | None = None, cmd: list = (
     needs += [p for p in _room_files().get(project, []) if os.path.isfile(p) and os.path.realpath(p) == p]
     engine = os.path.basename(str(cmd[0])).split(".")[0] if cmd else "claude"
     text = profile(private, here, config_dir, allow, listed, conf["wide"], env_path, needs, engine,
-                   _option(cmd, "--resume", "--session-id"), [p for row in conf["allow"].values() for p in row], ports, project)
+                   _option(cmd, "--resume", "--session-id"), [p for _, p in table], ports, project, read_only(conf, project))
     return _write_rules(_file_name(project), text, _shut_samples({**conf, "private": private}, here, allow, listed, env_path), ports)
 
 
