@@ -6,6 +6,7 @@
 
 --conf 를 주면 지금 켜진 설정은 그대로 두고 그 파일을 기준으로 본다(회사 맥에 두기 전에 확인). 방은 모두 「직원이 들어온 방」으로 친다.
 표: 열림 = 읽을 수 있음 · 막힘 = 못 읽음 · 일부 = 폴더는 닫혔고 안의 일부만 열림. 파일 내용은 출력하지 않는다.
+넓게 막기(wide)면 홈과 데몬 폴더에서 열려 있는 것도 보여 준다. 도구가 쓰는 폴더가 닫혔으면 `allow` 의 `*` 에 적는다.
 끝값: 0 정상 · 1 표에 적은 폴더가 없거나 안 열림(그 방의 일이 멈춘다) · 2 막이가 서지 않음
 """
 import argparse
@@ -36,6 +37,10 @@ if len(cwds) < len(a.rooms):
     load_config()
 
 
+ask = rg._lookup_uppers
+rg._lookup_uppers = lambda room: [] if room in cwds else ask(room)   # 폴더를 손으로 준 방은 서버에 묻지 않는다(윗방의 줄은 안 보인다)
+
+
 def folder_of(room: str) -> str:
     if room in cwds:
         return cwds[room]
@@ -54,7 +59,7 @@ work = Path(tempfile.mkdtemp(prefix="read-guard-check-"))
 conf = json.loads(Path(os.path.expanduser(a.conf) if a.conf else live / "read_guard.json").read_text(encoding="utf-8"))
 conf["rooms"] = a.rooms
 (work / "read_guard.json").write_text(json.dumps(conf, ensure_ascii=False), encoding="utf-8")
-rg._dir = lambda: work
+rg._conf_path, rg._rooms_path, rg._rules_dir = lambda: work / "read_guard.json", lambda: work / "rooms.json", lambda: work / "rules"
 bad = 0
 
 
@@ -76,17 +81,33 @@ for room in a.rooms:
         print(f"  막이가 서지 않음: {e}")
         bad = 2
         continue
-    if not listed:
-        print("  allow 표에 이 방의 줄이 없음")
-    for p in conf["private"]:
+    loaded = rg.load()
+    if listed and not any(r in loaded["allow"] for r in [room, *rg._upper_rooms(room)]):
+        print("  allow 표에 이 방의 줄이 없음 — 공통(*)과 자기 폴더만 열린다")
+    if rg._plan(loaded["private"], cwd, allow, listed)[3]:
+        print("  자기 폴더가 없음 — 도는 폴더는 이름 목록만 보이고 파일을 만들 수 없다. scripts/room_folder.py 로 폴더를 준다")
+    for p in loaded["private"]:
         full = os.path.expanduser(p)
         inside = sorted(os.listdir(full))
         got = [n for n in inside if opens(rules, os.path.join(full, n))]
-        state = "열림" if opens(rules, full) else "일부" if got else "막힘"
+        state = "열림" if len(got) == len(inside) and opens(rules, full) else "일부" if got else "막힘"
         print(f"  {state}  {p}" + (f"  → 열리는 것 {len(got)}/{len(inside)}: {', '.join(got)}" if state == "일부" else ""))
-    for p in dict.fromkeys(allow):
+    if loaded["wide"]:
+        home = str(Path.home())
+        for label, folder in (("홈", home), ("데몬 폴더", str(live))):
+            names = [n for n in sorted(os.listdir(folder)) if label != "홈" or n[0] != "."]
+            got = [n for n in names if opens(rules, os.path.join(folder, n))]
+            print(f"  {label}: {len(names) - len(got)}개 막힘 · 열린 것 {', '.join(got) or '없음'}")
+        names = subprocess.run([rg.SANDBOX_EXEC, "-f", rules, "/usr/bin/mdfind", "-count", "-onlyin", home, "kMDItemFSName == '*'"], capture_output=True, text=True, timeout=30).stdout.strip()
+        if names not in ("", "0"):
+            print(f"  ⚠️ 스팟라이트 검색으로 닫힌 파일 이름이 보입니다({names}개)")
+            bad = max(bad, 1)
+        hidden = [n for n in sorted(os.listdir(home)) if n[0] == "." and os.path.isdir(os.path.join(home, n)) and opens(rules, os.path.join(home, n))]
+        print(f"  홈의 숨은 폴더 중 열린 것(자료가 들었으면 private 에 적는다): {', '.join(hidden)}")
+    rows = [loaded["allow"].get(r, []) for r in ["*", room, *rg._upper_rooms(room)]]
+    for p in dict.fromkeys(p for row in rows for p in row):
         full = os.path.expanduser(p)
-        why = "없음" if not os.path.exists(full) else "안 열림" if not opens(rules, full) else ""
+        why = "바로가기라 열지 않음(실제 경로를 적는다)" if rg._linked(p) else "없음" if not os.path.exists(full) else "안 열림" if not opens(rules, full) else ""
         if why:
             print(f"  ⚠️ 표에 적었는데 {why}: {p}")
             bad = max(bad, 1)

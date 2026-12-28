@@ -95,11 +95,20 @@ with tempfile.TemporaryDirectory() as td:
     check("직원의 첫 글 → 막이에 들어간다", rg.note_member("branch:1717") is True)
     check("두 번째부터는 False", rg.note_member("branch:1717") is False)
     check("총괄 방은 직원이 있어도 열어 둔다", rg.note_member("branch:1712") is False and not rg.guarded("branch:1712"))
+    real_lookup, real_sleep, naps = rg._lookup_uppers, rg.time.sleep, []
+    rg._lookup_uppers, rg.time.sleep = lambda p: None, naps.append
+    try:
+        rg.guarded("branch:1720")
+        check("윗방을 한 번도 못 알아냈으면 돌리지 않는다", False)
+    except rg.ReadGuardError:
+        check("윗방을 한 번도 못 알아냈으면 돌리지 않는다(세 번 묻고)", naps == [0, 1, 3] and rg.guarded("branch:1717"))
+    rg.time.sleep = real_sleep
+    rg._lookup_uppers = lambda p: []
     check("다른 방은 그대로", not rg.guarded("branch:1720"))
 
     # 막힌 방 아래의 방 · 카드도 막힌다
     ups = {"branch:1800": ["branch:1717"], "kanban:9": ["branch:1720"], "kanban:10": ["branch:1800", "branch:1717"], "branch:1801": ["branch:1712"]}
-    real_lookup, calls = rg._lookup_uppers, []
+    calls = []
     rg._lookup_uppers = lambda p: (calls.append(p), ups.get(p, []))[1]
     rg._uppers.clear()
     check("막힌 방의 하위 방 · 카드는 막힌다", rg.guarded("branch:1800") and rg.guarded("kanban:10"))
@@ -118,9 +127,9 @@ with tempfile.TemporaryDirectory() as td:
     rg._lookup_uppers = lambda p: []
 
     if sys.platform == "darwin":
-        def run(script, room="branch:1717", cwd=scene):
+        def run(script, room="branch:1717", cwd=scene, *more):
             e = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin", "HOME": str(home)}
-            c = rg.wrap(["/bin/sh", "-c", script], room, cwd, e)
+            c = rg.wrap(["/bin/sh", "-c", script, *more], room, cwd, e)
             return subprocess.run(c, cwd=cwd, env=e, capture_output=True, text=True), c, e
         r, c, e = run("cat ../1717-씬/a.txt; cat ../1713-정산서/a.txt")
         check("막이로 감싼다", c[0] == rg.SANDBOX_EXEC and e["AGENT_BROWSER_ARGS"] == "--no-sandbox")
@@ -179,7 +188,7 @@ with tempfile.TemporaryDirectory() as td:
             (logs / slug(f)).mkdir(parents=True)
             (logs / slug(f) / "s.jsonl").write_text("log")
         wd, ba = f"{w}/workbench-data", f"{w}/docs/ba-enter"
-        table = {"private": [wd, ba, f"{w}/branches/1713-a"], "open_rooms": ["branch:1712"], "private_logs": [str(w)],
+        table = {"private": [wd, ba, f"{w}/branches/1713-a"], "open_rooms": ["branch:1712"], "wide": True,
                  "rooms": ["branch:1713", "branch:1717", "branch:1715", "branch:1721"],
                  "allow": {"*": [f"{ba}/00-공통-기준서.md", f"{ba}/09-자동화-작업대", f"{wd}/agent-key.txt", str(db)],
                            "branch:1713": [f"{wd}/BA-1", f"{ba}/01-정산서", f"{wd}/BA-2"], "branch:1715": [f"{wd}/BA-3"]}}
@@ -187,13 +196,13 @@ with tempfile.TemporaryDirectory() as td:
         reads = f"for f in {wd}/BA-1/a.txt {wd}/BA-2/a.txt {wd}/BA-3/a.txt {ba}/01-정산서/a.txt {ba}/02-고용보험/a.txt {ba}/09-자동화-작업대/a.txt " \
                 f"{ba}/00-공통-기준서.md {wd}/agent-key.txt {w}/docs/기타/a.txt {w}/branches/1713-a/a.txt; do cat $f 2>/dev/null >&2 && printf 1 || printf 0; done"
         r, _, _ = run(reads, "branch:1713", str(w / "branches/1713-a"))
-        check("표: 1번 방은 자기 자료 · 표에 적힌 남의 자료 · 공통만", r.stdout == "1101011111", r.stdout)
+        check("표: 1번 방은 자기 자료 · 표에 적힌 남의 자료 · 공통만", r.stdout == "1101011101", r.stdout)
         r, _, _ = run(reads, "branch:1717", str(w / "branches/1717-b"))
-        check("표에 줄이 없는 방은 공통만", r.stdout == "0000011110", r.stdout)
+        check("표에 줄이 없는 방은 공통만", r.stdout == "0000011100", r.stdout)
         rg._lookup_uppers = lambda p: ["branch:1715"] if p == "branch:1716" else []
         rg._uppers.clear()
         r, _, _ = run(reads, "branch:1716", str(w / "branches/1715-c/branches/1716-d"))
-        check("하위 방은 윗방의 줄을 물려받는다", r.stdout == "0010011110", r.stdout)
+        check("하위 방은 윗방의 줄을 물려받는다", r.stdout == "0010011100", r.stdout)
         rg._lookup_uppers = lambda p: []
         r, _, _ = run(f"ls {wd}; ls {ba}; echo x > {wd}/BA-3/new; echo ok > {wd}/BA-1/new && cat {wd}/BA-1/new; realpath {wd}/BA-1/a.txt >/dev/null && echo real",
                       "branch:1713", str(w / "branches/1713-a"))
@@ -203,22 +212,130 @@ with tempfile.TemporaryDirectory() as td:
                           "branch:1717", str(w / "branches/1717-b"))
             check(f"공통으로 연 DB 에 쓴다({mode})", r.returncode == 0 and r.stdout.strip() in ("1", "2"), r.stdout + r.stderr)
         r, _, _ = run(f"cat '{logs}/{slug(w)}/s.jsonl' '{logs}/{slug(w / 'branches/1713-a')}/s.jsonl'", "branch:1717", str(w / "branches/1717-b"))
-        check("프로젝트 폴더에서 돈 방들의 대화 기록(private_logs)과 1번 방의 기록은 막힌다", r.stdout == "" and r.stderr.count("not permitted") == 2, r.stdout + r.stderr)
-        r, _, _ = run(f"cat '{logs}/{slug(w)}/s.jsonl'; cat {wd}/BA-1/a.txt", "branch:1721", str(w))
-        check("자기 폴더가 없는 방: 자기 기록은 열리고 자료는 막힌다", r.stdout == "log", r.stdout + r.stderr)
+        check("프로젝트 폴더에서 돈 방들의 대화 기록과 1번 방의 기록은 막힌다", r.stdout == "" and r.stderr.count("not permitted") == 2, r.stdout + r.stderr)
+        look = f"cat '{logs}/{slug(w)}/s.jsonl'; cat {wd}/BA-1/a.txt"
+        r, _, _ = run(look, "branch:1721", str(w), "x", "--resume", "s")
+        r2, _, _ = run(look, "branch:1721", str(w), "x", "--resume", "other")
+        check("자기 폴더가 없는 방: 자기 세션 기록만 열리고 자료는 막힌다", (r.stdout, r2.stdout) == ("log", ""), r.stdout + r.stderr + r2.stdout)
         r, _, _ = run(f"mv {wd}/BA-1 {w}/x; mv {wd} {w}/y; ln -s {wd}/BA-3 {wd}/BA-1/link; cat {wd}/BA-1/link/a.txt", "branch:1713", str(w / "branches/1713-a"))
         check("연 폴더를 통해 옆 폴더로 새지 않는다", r.stdout == "" and (w / "workbench-data/BA-3").is_dir() and (w / "workbench-data/BA-1").is_dir(), r.stdout + r.stderr)
         # 점검 도구
         chk = subprocess.run([sys.executable, str(ROOT / "read_guard_check.py"), "--conf", str(conf), "--config-dir", str(ddir), "branch:1713", "branch:1717",
                               "--cwd", f"branch:1713={w}/branches/1713-a", "--cwd", f"branch:1717={w}/branches/1717-b"], capture_output=True, text=True)
         check("점검 도구: 방별 표", chk.returncode == 0 and "BA-1, BA-2, agent-key.txt, chat.db" in chk.stdout and chk.stdout.count("■") == 2, chk.stdout + chk.stderr)
-        for why, bad in (("전체를 여는 *", {**table, "allow": {"*": [str(w)]}}), ("상대 경로", {**table, "allow": {"branch:1713": ["BA-1"]}}), ("목록이 아님", {**table, "allow": ["x"]})):
+        for why, bad in (("전체를 여는 *", {**table, "allow": {"*": [str(w)]}}), ("상대 경로", {**table, "allow": {"branch:1713": ["BA-1"]}}), ("목록이 아님", {**table, "allow": ["x"]}),
+                         ("넓게 막지 않고 표만", {k: v for k, v in table.items() if k != "wide"})):
             conf.write_text(json.dumps(bad, ensure_ascii=False))
             try:
                 rg.wrap(cmd, "branch:1713", str(w / "branches/1713-a"), dict(env))
                 check(f"틀린 표({why}): 돌리지 않는다", False)
             except rg.ReadGuardError:
                 check(f"틀린 표({why}): 돌리지 않는다", True)
+        # 여러 방이 같이 쓰는 폴더에서 도는데 표에 자기 줄이 있는 방 — 도는 폴더가 통째로 열리면 막이가 없는 것과 같다(12/28 실제로 그랬다)
+        conf.write_text(json.dumps({**table, "allow": {**table["allow"], "branch:1721": [f"{wd}/BA-3"]}}, ensure_ascii=False))
+        r, _, _ = run(reads, "branch:1721", str(w))
+        check("같이 쓰는 폴더에서 도는 방: 표에 적힌 것만", r.stdout == "0010011100", r.stdout)
+
+        # ── 넓게 막기 (wide) — 자료 자리를 하나씩 적지 않는다
+        P = ddir / "projects" / "ba-work"
+        put = lambda f, t="x": (f.parent.mkdir(parents=True, exist_ok=True), f.write_text(t))
+        for f in ("branches/1713-a/a.txt", "branches/1717-b/a.txt", "data/BA-1/a.txt", "data/BA-4/a.txt", "data/BA-4/secret/a.txt", "docs/00.md", "docs/uploaded/올린것.pdf",
+                  "docs/uploaded/남의것.pdf", "CLAUDE.md", ".claude/settings.json", ".git/config"):
+            put(P / f)
+        for f in (home / "ba-handoff/a.txt", home / "Downloads/a.txt", home / "메모.txt", home / ".Trash/a.txt", home / "Library/a.txt", home / "bin/tool",
+                  ddir / "ba-secure/BA-5/a.txt", ddir / "daemon.log", ddir / "config.json", ddir / "prompts/_combined_branch_1717.md", ddir / "prompts/_combined_branch_1713.md",
+                  home / ".claude/history.jsonl", home / ".claude/file-history/s1/f", home / ".claude/skills/a.md", home / ".codex/sessions/a.jsonl", home / ".zshrc"):
+            put(f)
+        for f in (P, P / "branches/1713-a", P / "branches/1717-b"):
+            put(logs / slug(f) / "s.jsonl", "log")
+        wide = {"wide": True, "open_rooms": ["branch:1712"], "rooms": ["branch:1713", "branch:1717", "branch:1721", "branch:1800", "general"],
+                "allow": {"*": [f"{P}/docs/00.md"], "branch:1713": [f"{P}/data/BA-1", f"{ddir}/ba-secure/BA-5"], "branch:1721": [f"{P}/data/BA-4"]}}
+        conf.write_text(json.dumps(wide, ensure_ascii=False))
+        own13, own17 = P / "branches/1713-a", P / "branches/1717-b"
+
+        def sees(room, cwd, paths, cmd=()):
+            """열리는 것의 이름들 — 폴더는 목록, 파일은 읽기."""
+            e = {"PATH": f"{home}/bin:/usr/bin:/bin", "HOME": str(home)}
+            got = []
+            c = rg.wrap(["/bin/sh", "-c", "for f; do if [ -d \"$f\" ]; then ls \"$f\" >/dev/null 2>&1; else head -c1 \"$f\" >/dev/null 2>&1; fi && printf 1 || printf 0; done",
+                         "x", *map(str, paths), *cmd], room, str(cwd), e)
+            r = subprocess.run(c, cwd=str(cwd), env=e, capture_output=True, text=True)
+            return [Path(p).name if Path(p).name not in ("a.txt", "s.jsonl") else Path(p).parent.name for p, ok in zip(paths, r.stdout) if ok == "1"]
+
+        away = [home / "ba-handoff", home / "ba-handoff/a.txt", home / "Downloads/a.txt", home / "메모.txt", home / ".Trash/a.txt", ddir, ddir / "projects", ddir / "daemon.log",
+                ddir / "prompts/_combined_branch_1713.md", home / ".claude/history.jsonl", home / ".claude/file-history", home / ".codex/sessions/a.jsonl", P / ".git/config", P / "docs/uploaded/남의것.pdf"]
+        check("넓게: 적지 않은 자리도 전부 닫힌다", sees("branch:1713", own13, away) == [], str(sees("branch:1713", own13, away)))
+        tools = [home / "Library/a.txt", home / "bin/tool", ddir / "config.json", home / ".claude/skills/a.md", home / ".zshrc", P / "CLAUDE.md", P / ".claude/settings.json"]
+        check("넓게: 도구가 쓰는 자리는 열린다", len(sees("branch:1713", own13, tools)) == len(tools), str(sees("branch:1713", own13, tools)))
+        data = [own13 / "a.txt", own17 / "a.txt", P / "data/BA-1/a.txt", P / "data/BA-4/a.txt", ddir / "ba-secure/BA-5/a.txt", P / "docs/00.md",
+                *(logs / slug(f) / "s.jsonl" for f in (P, own13, own17))]
+        for room, cwd, want in (("branch:1713", own13, ["1713-a", "BA-1", "BA-5", "00.md", slug(own13)]), ("branch:1717", own17, ["1717-b", "00.md", slug(own17)]),
+                                ("branch:1721", P, ["BA-4", "00.md"]), ("branch:1800", P, ["00.md"]), ("general", home, ["00.md"]), ("general", ddir, ["00.md"])):
+            got = sees(room, cwd, data)
+            check(f"넓게: {room} ({Path(cwd).name}) 는 자기 것만", got == want, str(got))
+        check("넓게: 폴더가 없는 방도 하던 대화는 이어진다", sees("branch:1721", P, data, ["--resume", "s"]) == ["BA-4", "00.md", slug(P)])
+        # 다음 턴을 노리고 바로가기를 심는 것 — 표에 적힌 파일 · 아직 없는 자리 · 첨부
+        conf.write_text(json.dumps({**wide, "allow": {**wide["allow"], "*": [f"{P}/docs/00.md", f"{P}/docs/없는파일.md"]}}, ensure_ascii=False))
+        late = own17 / "docs/uploaded/a.pdf"
+        put(late)
+        rg.note_files("branch:1717", [late, P / "data/BA-1/a.txt"], str(own17))   # 두 번째는 메시지에 지어 적은 경로 — 받지 않는다
+        r, _, _ = run(f"rm {P}/docs/00.md; mv {P}/docs/00.md {own17}/m; ln -sf {P}/data/BA-1/a.txt {P}/docs/00.md; ln -s {P}/data/BA-1/a.txt {P}/docs/없는파일.md; "
+                      f"rm {late}; ln -s {P}/data/BA-4/a.txt {late}; echo 고침 >> {P}/docs/00.md; cat {P}/docs/00.md; ls -l {late} | grep -c -- '->'", "branch:1717", str(own17))
+        check("넓게: 표에 적힌 파일은 고칠 수 있지만 바로가기로 바꿀 수 없다", r.stdout.split() == ["x고침", "1"] and not (P / "docs/00.md").is_symlink() and not os.path.lexists(P / "docs/없는파일.md"),
+              r.stdout + r.stderr)
+        conf.write_text(json.dumps({**wide, "allow": {"*": [f"{own17}/sub/new.md"]}}))
+        r, _, _ = run(f"mkdir st; ln -s {P}/data st/new.md; mv st sub; ls -l sub | grep -c -- '->'", "branch:1717", str(own17))
+        check("넓게: 아직 없는 자리에 바로가기를 폴더째 옮겨 넣어도 따라가지 않는다", r.stdout.strip() == "1" and sees("branch:1717", own17, [P / "data/BA-1/a.txt"]) == [], r.stdout + r.stderr)
+        got = sees("branch:1717", own17, [P / "data/BA-1/a.txt", P / "data/BA-4/a.txt", late])
+        check("넓게: 첨부를 바로가기로 바꿔도 · 경로를 지어 적어도 안 열린다", got == [], str(got))
+        conf.write_text(json.dumps(wide, ensure_ascii=False))
+        # 같은 방에서 두 개가 겹쳐 돌 때 — 규칙 파일이 서로를 덮지 않는다
+        e = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+        two = [rg.wrap(["/bin/cat", str(own17 / "a.txt"), "--append-system-prompt-file", str(ddir / f"prompts/_combined_branch_{n}.md")], "branch:1717", str(own17), e) for n in (1713, 1717)]
+        check("겹쳐 도는 두 실행은 규칙 파일이 다르다", two[0][2] != two[1][2] and all(Path(c[2]).exists() for c in two))
+        for f in ("Library/Mobile Documents/x/a.txt", "Library/CloudStorage/x/a.txt", "Library/Group Containers/x/a.txt", ".claude/image-cache/s9/a.txt", ".claude/sessions/1.json"):
+            put(home / f)
+        got = sees("branch:1713", own13, [home / f for f in ("Library/Mobile Documents/x/a.txt", "Library/CloudStorage/x/a.txt", "Library/Group Containers/x/a.txt",
+                                                             ".claude/image-cache/s9/a.txt", ".claude/sessions/1.json", ".claude/file-history/s1/f")])
+        check("넓게: 클라우드 드라이브 · 앱 보관함 · 다른 세션의 사본은 닫힌다", got == [], str(got))
+        check("넓게: 자기 세션의 사본은 열린다", sees("branch:1713", own13, [home / ".claude/file-history/s1/f"], ["--resume", "s1"]) == ["f"])
+        r, _, _ = run(f"ls; echo x > {P}/new; echo x > {P}/CLAUDE.md; echo x > {P}/.claude/settings.json; mv {P}/data {P}/d2; mv {home}/ba-handoff {own13}/h; ln {home}/ba-handoff/a.txt {own13}/hl; "
+                      f"cat {own13}/h* 2>/dev/null; echo ok > {P}/data/BA-4/new && cat {P}/data/BA-4/new", "branch:1721", str(P))
+        check("넓게: 같이 쓰는 폴더는 이름만 보이고 고치거나 옮길 수 없다", r.stdout == "CLAUDE.md\nbranches\ndata\ndocs\nok\n" and not (P / "new").exists()
+              and (P / "CLAUDE.md").read_text() == "x" and (P / "data").is_dir(), r.stdout + r.stderr)
+        # 이번 실행의 지침 파일과 이 방에 올라온 첨부
+        mine = [ddir / "prompts/_combined_branch_1717.md", P / "docs/uploaded/올린것.pdf"]
+        rg.note_files("branch:1717", [mine[1]], str(own17))
+        check("넓게: 다른 폴더의 첨부는 받지 않는다", sees("branch:1717", own17, [mine[1]]) == [])
+        rg.note_files("branch:1717", [mine[1]], str(P), by_member=True)
+        check("넓게: 직원 글에 적힌 경로는 받지 않는다", sees("branch:1717", own17, [mine[1]]) == [])
+        got_dl = ddir / "downloads/받은것.pdf"
+        put(got_dl)
+        rg.note_files("branch:1717", [got_dl], str(own17), by_member=True)
+        check("넓게: 데몬이 내려받은 첨부는 직원 것도 열린다", sees("branch:1717", own17, [got_dl]) == ["받은것.pdf"])
+        rg.note_files("branch:1717", [mine[1]], str(P))
+        got = sees("branch:1717", own17, [*mine, P / "docs/uploaded/남의것.pdf"], ["--append-system-prompt-file", str(mine[0])])
+        check("넓게: 자기 지침 파일과 자기 방 첨부는 열린다", got == [m.name for m in mine], str(got))
+        check("넓게: 그 첨부는 다른 방에서 안 열린다", sees("branch:1713", own13, mine) == [])
+        # 막을 폴더를 같이 적으면 연 폴더 안에서도 닫힌다(도는 폴더 안), 표에 적은 것은 이긴다
+        conf.write_text(json.dumps({**wide, "private": [f"{own17}/branches"]}))
+        put(own17 / "branches/1799/a.txt")
+        check("넓게 + 막을 폴더: 자기 폴더 안의 막을 폴더는 닫힌다", sees("branch:1717", own17, [own17 / "a.txt", own17 / "branches/1799/a.txt"]) == ["1717-b"])
+        for why, bad in (("모든 방에 여는 것이 한 방만 여는 것을 품음", {**wide, "allow": {**wide["allow"], "*": [f"{P}/data"]}}),):
+            conf.write_text(json.dumps(bad, ensure_ascii=False))
+            try:
+                rg.wrap(cmd, "branch:1713", str(own13), dict(env))
+                check(f"틀린 표({why}): 돌리지 않는다", False)
+            except rg.ReadGuardError:
+                check(f"틀린 표({why}): 돌리지 않는다", True)
+        conf.write_text(json.dumps(wide, ensure_ascii=False))
+        check("막이가 있는 방의 지침에만 설명이 붙는다", rg.with_note("지침", "branch:1713").startswith("지침\n\n## 이 방에서") and rg.with_note("지침", "branch:1712") == "지침")
+        before = sorted(p.name for p in ddir.iterdir())
+        chk = subprocess.run([sys.executable, str(ROOT / "read_guard_check.py"), "--conf", str(conf), "--config-dir", str(ddir), "branch:1713", "branch:1721",
+                              "--cwd", f"branch:1713={own13}", "--cwd", f"branch:1721={P}"], capture_output=True, text=True,
+                             env={**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}"})
+        check("점검 도구: 넓게", chk.returncode == 0 and "열린 것 Library, bin" in chk.stdout and chk.stdout.count("자기 폴더가 없음") == 1 and before == sorted(p.name for p in ddir.iterdir()),
+              chk.stdout + chk.stderr)
         conf.write_text(keep)
         # 실행 파일이 없을 때 · 덜 깔렸을 때는 Popen 과 같은 오류
         for name, body, want in (("missing", None, 2), ("broken", "plain text", 8)):

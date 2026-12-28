@@ -471,6 +471,7 @@ def _run_claude(
         )
         combined = (combined + "\n\n" + workspace_note) if combined else workspace_note
 
+    combined = read_guard.with_note(combined, project)
     if combined:
         # D9-A: unique file per session key to avoid race condition with parallel team members
         _safe_key = _sid_key.replace(":", "_")
@@ -1752,6 +1753,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         ctx_stable = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, prompt_content] if p)
         combined = "\n\n".join(p for p in [ctx_stable, session_context] if p)
 
+    combined = read_guard.with_note(combined, project)
     bot_name = config.get("bot_name", "bot")
 
     # 지침은 프로젝트 폴더 AGENTS.md 에 쓰지 않는다(2026-11-23) — 예전 데몬이 남긴 블록은 걷어내고 stdin 으로 넣는다.
@@ -2197,6 +2199,7 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
     proj_settings = ctx["proj_settings"]
     sid = get_gemini_session_id(project)
     combined, prompt = _engine_prompts(project, ctx, sid, prompt)
+    combined = read_guard.with_note(combined, project)
 
     # 모델: 브랜치 > 프로젝트 > config > 기본값. gemini-* 가 아닌 코드(claude/gpt 잔재)는 무시.
     branch_model = branch_data.get("model") if ctx["is_branch"] and branch_data else None

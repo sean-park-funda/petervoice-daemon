@@ -257,9 +257,10 @@ class Worker(threading.Thread):
         try:
             if _company_member and read_guard.note_member(project):
                 logger.info(f"[read-guard] {project} is guarded from now on (a company member wrote here)")
+            read_guard.note_files(project, downloaded_paths, get_project_dir(project), _company_member)
             if read_guard.guarded(project):
                 read_guard.prepare(project, get_project_dir(project))
-        except read_guard.ReadGuardError as e:
+        except (read_guard.ReadGuardError, OSError) as e:
             logger.error(f"[read-guard] turn refused in {project}: {e}")
             self.reply(f"개인정보 폴더를 막지 못해 비서를 돌리지 않았습니다. 관리자에게 알려 주세요.\n({e})", reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
@@ -775,10 +776,16 @@ class Worker(threading.Thread):
         if member_gate.is_company_member(m):
             if member_gate.blocked_notice(text):
                 return False   # 막힌 명령은 평소 경로가 안내한다
-            read_guard.note_member(project)
-            if read_guard.guarded(project) and not getattr(live, "guarded", False):
+            try:
+                read_guard.note_member(project)
+                closed = read_guard.guarded(project)
+            except (read_guard.ReadGuardError, OSError):
+                return False   # 평소 경로가 이유를 알린다
+            if closed and not getattr(live, "guarded", False):
                 return False   # 막이 없이 돌고 있는 턴에 직원의 글을 넣지 않는다 — 다음 턴부터 막이 안에서 돈다
         files = m.get("files", [])
+        if files and getattr(live, "guarded", False):
+            return False   # 돌고 있는 턴의 막이는 이 첨부를 모른다 — 다음 턴에서 연다
         paths, ephemeral = resolve_files(files) if files else ([], [])
         if not text and not paths:
             return False
