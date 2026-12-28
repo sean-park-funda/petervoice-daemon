@@ -862,7 +862,11 @@ def _run_claude(
             if etype == "assistant":
                 _amsg = event.get("message", {})
                 total_usage["model"] = _amsg.get("model", "") or total_usage["model"]
-                msg_content = _amsg.get("content", [])
+                # 실행 중 전달에 대한 답(cat <<'PV_SAY')은 도구 줄이 아니라 본문 글로 다룬다 — 바로 보이게 이번 이벤트에서 흘려보낸다.
+                msg_content, _said = live_turns.expand_say(_amsg.get("content", []))
+                if _said:
+                    last_stream_time = 0.0
+                    logger.info(f"[live] {project}: mid-turn answer sent to chat ({_said} chars)")
                 for block in msg_content:
                     if block.get("type") == "tool_use":
                         last_tool_time = time.time()

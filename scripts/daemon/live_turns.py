@@ -26,6 +26,7 @@ LiveTurn = 한 프로세스의 입력 창구.
 import json
 import logging
 import queue
+import re
 import threading
 import time
 import uuid as _uuid
@@ -73,9 +74,38 @@ class PipeLines:
 # 실행 중에 넣는 메시지의 머리말 — 「덧붙임 / 바꾸기」를 사람이 고르지 않고 에이전트가 글을 보고 판단한다(계획서 6절).
 MID_TURN_HEADER = (
     "[실행 중 전달 — 네가 작업하는 도중에 유저가 보낸 메시지다. 하던 일의 정정인지 · 덧붙임인지 · 끝난 뒤에 할 일인지 · "
-    "질문인지 스스로 판단해 반영하고, 어떻게 받아들였는지 답에 한 줄로 밝혀라. 되돌릴 수 없는 행동(배포 · 발송 · 삭제 · 결제) "
-    "직전인데 뜻이 애매하면 멈추고 물어라.]"
+    "질문인지 스스로 판단해 반영하고, 어떻게 받아들였는지 답에 한 줄로 밝혀라. "
+    # 2026-12-28 branch:1973 — 도구 사이에 쓴 글은 API 가 요약한 생각 칸으로 바꿔 돌려주기도 해서(비밀번호 답이 그렇게 사라졌다)
+    # 지금 보여야 할 답은 도구 입력으로 받는다. 도구 입력은 요약되지 않는다 → expand_say 가 꺼내 채팅 본문에 넣는다.
+    "질문이거나 무엇을 달라는 글이면 하던 일을 잇기 전에 답부터 보내라. 도구 사이에 그냥 쓴 글은 유저에게 안 보일 수 있으니, "
+    "그 답은 Bash 로 cat <<'PV_SAY' 를 실행해 안에 적고 마지막 줄을 PV_SAY 로 닫아라 — 적은 글이 그대로 채팅에 올라간다(변수는 풀리지 않으니 "
+    "값을 직접 적는다). 유저가 답을 못 봤다고 하면 이미 줬다고 하지 말고 같은 방법으로 다시 보내라. "
+    "되돌릴 수 없는 행동(배포 · 발송 · 삭제 · 결제) 직전인데 뜻이 애매하면 멈추고 물어라.]"
 )
+_SAY_RE = re.compile(r"^[ \t]*cat[ \t]+<<[ \t]*(['\"]?)PV_SAY\1[ \t]*\n(.*?)\n?^[ \t]*PV_SAY[ \t]*$\n?", re.S | re.M)
+
+
+def expand_say(blocks):
+    """assistant 블록 목록에서 「채팅에 바로 보내는 글」(Bash 의 cat <<'PV_SAY' … PV_SAY)을 text 블록으로 바꾼다 → (블록 목록, 보낸 글자 수).
+    같은 명령에 다른 일이 붙어 있으면 남은 명령은 도구 블록으로 남긴다."""
+    out, said = [], 0
+    for b in blocks:
+        cmd = (b.get("input") or {}).get("command") if b.get("type") == "tool_use" and b.get("name") == "Bash" else None
+        if not isinstance(cmd, str) or "PV_SAY" not in cmd:
+            out.append(b)
+            continue
+        texts = [t for t in (m.group(2).strip() for m in _SAY_RE.finditer(cmd)) if t]
+        if not texts:
+            out.append(b)
+            continue
+        out += [{"type": "text", "text": t} for t in texts]
+        said += sum(map(len, texts))
+        rest = _SAY_RE.sub("", cmd).strip()
+        if rest:
+            out.append({**b, "input": {**b["input"], "command": rest}})
+    return out, said
+
+
 RIDER_HEADER = "━━━ 같이 와 있던 자동 메시지 (유저 메시지와 함께 보고 판단한다 · 릴레이에는 답장하지 않는다) ━━━"
 # 자동 메시지(릴레이 · 알림)만 실행 중에 넣을 때의 머리말 (2026-12-01 · config stream_input_auto).
 # 유저 글이 아니라는 것과 「순서는 네가 정한다」를 밝힌다 — 뒤의 릴레이가 앞의 것을 바꾸거나 거두는 경우가 이 기능의 까닭이다.
