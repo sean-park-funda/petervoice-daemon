@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 import daemon.globals as g
+from daemon import read_guard
 from daemon.limits import build_claude_env, seat_config_dir, resolve_account_name
 from daemon.globals import (
     config, sessions_lock, shutdown_event, logger,
@@ -509,6 +510,8 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
     killer = None
     timed_out = threading.Event()
     try:
+        # 회고가 켜져 있으면 파일을 읽고 쓴다 — 막이가 있는 방이면 같은 막이 안에서
+        cmd = read_guard.wrap(cmd, project, project_dir or os.getcwd(), claude_env)
         proc = subprocess.Popen(
             # stderr 는 읽지 않으므로 버린다 — PIPE 로 두면 64KB 가 차는 순간 CLI 가 멈춘다
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

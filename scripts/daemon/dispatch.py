@@ -114,6 +114,11 @@ def bundle_part_heads(msg: dict) -> list:
 
 
 def is_automatic(msg: dict) -> bool:
+    # 회사 직원이 친 글은 머리말이 무엇이든 사람 글이다 — 「[relay from:…]」 로 시작하게 써서 자동 메시지 길(묶음 · 실행 중 넣기)로
+    # 들어가면 직원 표시가 사라져 명령 막기와 읽기 막이를 비켜 간다 (2026-12-28)
+    from daemon.member_gate import is_company_member
+    if is_company_member(msg):
+        return False
     # 묶음은 자동 메시지만 묶으므로 늘 자동이다. 본문이 「[자동 메시지 N건 묶음]」으로 시작해 머리말로는 안 잡힌다 —
     # 돌던 묶음 턴이 재시작으로 끊겨 복구될 때(큐에는 합쳐진 메시지가 남는다) 사람으로 분류돼 사람 예비 칸을 쓰고
     # 자동 칸 상한에도 안 잡혔다 (2026-11-25 16:45 Sean 맥: 복구 묶음 950·1084·1324, 사람 메시지 82~282초 대기).

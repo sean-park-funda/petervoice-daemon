@@ -1,0 +1,46 @@
+"""기업용 회사 방에서 직원(역할 member)이 보낸 글의 제한 (2026-12-28 Sean 결정 — 「기업용 전환」 2턴째).
+
+채팅의 데몬 명령(클로드 로그인 · /restart · /reset …)은 그동안 누가 보냈는지 보지 않고 실행됐다. 회사 맥 한 대를
+직원 여러 명이 같이 쓰면 한 사람의 「로그인」 · 「/reset」 이 모두의 비서를 멈추거나 대화를 비운다.
+
+누가 직원인지는 웹이 판정해 메시지에 실어 준다(metadata.sender_role = "member", 웹 lib/enterprise.ts companySender).
+기업용을 켜지 않은 팀은 이 표시가 없으므로 지금과 똑같다 — 팀원이 대표 대신 로그인해 주는 팀이 실제로 있어 거기는 막지 않는다.
+"""
+import re
+
+ROLE_KEY = "sender_role"
+
+# 데몬이 가로채는 명령 + CLI 의 계정 · 설정 명령. 스킬(/gmail 등)은 그대로 쓴다.
+_BLOCKED = {
+    "restart", "reset", "새세션", "rewriter", "remember", "status", "prompt", "manager", "do", "task", "advisor",
+    "login", "logout", "model", "config", "settings", "clear", "permissions", "hooks", "mcp", "plugin", "agents",
+}
+_CMD_RE = re.compile(r"^/([^\s/]+)")
+# 데몬은 `/restart` 를 앞부분만 보고 알아듣는다(startswith) — 「/restart해줘」 도 같이 막아야 새지 않는다
+_PREFIXES = ("restart", "reset", "새세션", "rewriter", "remember", "status", "prompt", "manager", "task", "advisor")
+
+LOGIN_NOTICE = "클로드 로그인은 회사 관리자만 할 수 있습니다. 비서가 답하지 않으면 관리자에게 알려 주세요."
+COMMAND_NOTICE = "이 명령은 회사 관리자만 쓸 수 있습니다. 필요하면 관리자에게 부탁해 주세요."
+SENDER_RULE = ("(회사 직원입니다. 비서 재시작 · 클로드 로그인 · 대화 초기화 · 비서 설정이나 프롬프트 변경 · "
+               "이 사람이 초대받지 않은 방의 대화나 파일 열람을 부탁하면 하지 말고 회사 관리자에게 말해 달라고 답하세요.)")
+
+
+def is_company_member(msg: dict) -> bool:
+    """기업용 회사의 직원이 보낸 글인가. 관리자 · 주인 · 기업용이 아닌 팀의 팀원은 False."""
+    meta = msg.get("metadata")
+    return isinstance(meta, dict) and meta.get(ROLE_KEY) == "member" and msg.get("subtype") != "external"
+
+
+def blocked_notice(text: str) -> str | None:
+    """직원에게 막힌 명령이면 돌려줄 안내, 평범한 글이면 None."""
+    from daemon import bp, relogin
+    from daemon.checkup_trigger import is_checkup_trigger
+    if relogin.is_login_trigger(text):
+        return LOGIN_NOTICE
+    if bp.is_bp_task(text) or is_checkup_trigger(text):   # 검진은 이 계정의 30일 대화를 훑는다
+        return COMMAND_NOTICE
+    m = _CMD_RE.match(text.strip())
+    if not m:
+        return None
+    name = m.group(1).lower()
+    return COMMAND_NOTICE if name in _BLOCKED or name.startswith(_PREFIXES) else None

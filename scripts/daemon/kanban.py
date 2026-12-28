@@ -19,6 +19,7 @@ from daemon.limits import build_claude_env, seat_config_dir, resolve_account_nam
 from daemon.api import api_request
 import model_families
 from daemon.models import resolve_claude
+from daemon import read_guard
 from daemon.supabase import (
     resolve_user_id, get_project_dir, fetch_prompt_from_supabase,
     _fetch_project_settings,
@@ -323,7 +324,7 @@ def run_kanban_claude(
     try:
         g.claude_semaphore.acquire()
         proc = subprocess.Popen(
-            cmd,
+            read_guard.wrap(cmd, f"kanban:{card_id}", project_dir, claude_env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=project_dir,

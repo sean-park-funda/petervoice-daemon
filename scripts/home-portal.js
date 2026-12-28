@@ -1213,6 +1213,8 @@ function serveDocsFile(res, docsDir, filePath, opts = {}) {
       "Cache-Control": "private, max-age=300",
       "Accept-Ranges": "bytes",
     };
+    // SVG 는 주소로 바로 열면 안의 스크립트가 이 주소(주인의 로그인 쿠키가 있는 곳)에서 돈다. 그림으로 쓰는 데는 영향이 없다 (2026-12-28)
+    if (/svg|xml/.test(mime)) headers["Content-Security-Policy"] = "script-src 'none'; sandbox";
     if (opts.download) {
       // 한글 파일명: ASCII 폴백 + RFC 5987 filename* 병기
       const name = path.basename(fullPath);
@@ -3056,18 +3058,21 @@ const server = http.createServer((req, res) => {
       content = content.replace(/!\[([^\]]*)\]\((?!http|data:)([^)]+)\)/g, (match, alt, imgPath) => {
         const cleanPath = imgPath.startsWith("./") ? imgPath.slice(2) : imgPath;
         const resolvedImg = docDir ? `${docDir}/${cleanPath}` : cleanPath;
-        return `![${alt}](/api/docs/file?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedImg)}${token ? "&token=" + token : ""})`;
+        return `![${alt}](/api/docs/file?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedImg)}${token ? "&token=" + encodeURIComponent(token) : ""})`;
       });
       // 상대 .md 링크를 공유 뷰어 URL로 변환 (안 하면 포탈이 인증 필요 응답)
       content = content.replace(/(?<!!)\[([^\]]*)\]\((?!https?:|data:|mailto:|#|\/)([^)#]+\.md)(#[^)]*)?\)/g, (match, text, linkPath, hash) => {
         const cleanPath = linkPath.startsWith("./") ? linkPath.slice(2) : linkPath;
         const resolvedDoc = docDir ? `${docDir}/${cleanPath}` : cleanPath;
-        return `[${text}](/share?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedDoc)}${token ? "&token=" + token : ""}${hash || ""})`;
+        return `[${text}](/share?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedDoc)}${token ? "&token=" + encodeURIComponent(token) : ""}${hash || ""})`;
       });
     }
 
-    const escapedContent = content.replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&/g, "&amp;");
+    const escapedContent = content.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const lang = isCode ? ext.slice(1) : "text";
+    // 문서는 주인이 아닌 사람(팀원 · 직원)도 쓴다. 문서에 든 스크립트가 이 주소(주인의 로그인 쿠키가 있는 곳)에서 돌면
+    // 안 되므로 두 겹으로 막는다: ① 아래 nonce 가 붙은 우리 스크립트만 실행(CSP) ② 마크다운을 그린 결과를 정화(DOMPurify).
+    const nonce = crypto.randomBytes(16).toString("base64");
 
     const html = `<!DOCTYPE html>
 <html lang="ko">
@@ -3076,13 +3081,14 @@ const server = http.createServer((req, res) => {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${title} — PeterVoice</title>
 ${isMarkdown ? `
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\/script>
-<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"><\/script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown-light.min.css">
 ` : `
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1/themes/prism.min.css">
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1/prism.min.js"><\/script>
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1/plugins/autoloader/prism-autoloader.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/prismjs@1/prism.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/prismjs@1/plugins/autoloader/prism-autoloader.min.js"><\/script>
 `}
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -3108,11 +3114,27 @@ ${isMarkdown ? `
 <div class="container">
 ${isMarkdown
   ? `<div id="md" class="markdown-body"></div>
-<script>
+<script nonce="${nonce}">
 const raw = ${JSON.stringify(content).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")};
-document.getElementById('md').innerHTML = marked.parse(raw);
+const box = document.getElementById('md');
+if (window.DOMPurify && DOMPurify.isSupported && window.marked) {
+  // 이 주소(포탈)로 가는 요청은 문서 파일만 — 그림인 척 포탈의 다른 기능을 부르지 못하게
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    for (const name of ['src', 'srcset', 'poster', 'background']) {
+      const v = node.getAttribute && node.getAttribute(name);
+      if (!v) continue;
+      let ok = false;
+      try { const u = new URL(v, location.href); ok = u.origin !== location.origin ? name !== 'srcset' : u.pathname === '/api/docs/file'; } catch {}
+      if (!ok) node.removeAttribute(name);
+    }
+  });
+  box.innerHTML = DOMPurify.sanitize(marked.parse(raw), { FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'] });
+} else {
+  box.style.whiteSpace = 'pre-wrap'; // 정화기를 못 받으면 글자로만 보여 준다
+  box.textContent = raw;
+}
 // Mermaid 다이어그램 렌더링
-mermaid.initialize({ startOnLoad: false, theme: 'default' });
+if (window.mermaid) mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' });
 document.querySelectorAll('code.language-mermaid').forEach((el, i) => {
   const pre = el.parentElement;
   const div = document.createElement('div');
@@ -3120,25 +3142,31 @@ document.querySelectorAll('code.language-mermaid').forEach((el, i) => {
   div.textContent = el.textContent;
   pre.replaceWith(div);
 });
-mermaid.run();
+if (window.mermaid) mermaid.run();
 // 이미지 라이트박스
 document.addEventListener('click', e => {
   if (e.target.tagName === 'IMG' && e.target.closest('.markdown-body')) {
     const lb = document.getElementById('lightbox');
     lb.querySelector('img').src = e.target.src;
     lb.classList.add('active');
+  } else if (e.target.closest('#lightbox')) {
+    document.getElementById('lightbox').classList.remove('active');
   }
 });
 <\/script>`
   : `<div class="code-wrap"><code class="language-${lang}">${escapedContent}</code></div>
-<script>Prism.highlightAll();<\/script>`
+<script nonce="${nonce}">Prism.highlightAll();<\/script>`
 }
 </div>
-<div id="lightbox" class="lightbox" onclick="this.classList.remove('active')"><img src="" alt=""></div>
+<div id="lightbox" class="lightbox"><img alt=""></div>
 </body>
 </html>`;
 
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": `script-src 'nonce-${nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'; form-action 'none'`,
+      "X-Content-Type-Options": "nosniff",
+    });
     res.end(html);
   }
   // Git API: /api/git/repos — 디렉토리에서 git 리포 스캔

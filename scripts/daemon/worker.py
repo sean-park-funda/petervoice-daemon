@@ -245,10 +245,30 @@ class Worker(threading.Thread):
             active_projects.add(project)
         self.heartbeat(is_working=True, current_task=f"{text[:50]}", project=project)
 
+        # ── 기업용 회사의 직원이 보낸 글 (2026-12-28) — 데몬 명령은 관리자만, 방에는 읽기 막이 ──
+        from daemon import member_gate, read_guard
+        _company_member = member_gate.is_company_member(msg)
+        _notice = member_gate.blocked_notice(text) if _company_member else None
+        if _notice:
+            logger.info(f"[{self.bot_name}] company member {msg.get('from_user_id')} tried a daemon command in {project} — refused")
+            self.reply(_notice, reply_to=[msg_id], project=project)
+            dequeue_message(msg_id)
+            return
+        try:
+            if _company_member and read_guard.note_member(project):
+                logger.info(f"[read-guard] {project} is guarded from now on (a company member wrote here)")
+            if read_guard.guarded(project):
+                read_guard.prepare(project, get_project_dir(project))
+        except read_guard.ReadGuardError as e:
+            logger.error(f"[read-guard] turn refused in {project}: {e}")
+            self.reply(f"개인정보 폴더를 막지 못해 비서를 돌리지 않았습니다. 관리자에게 알려 주세요.\n({e})", reply_to=[msg_id], project=project)
+            dequeue_message(msg_id)
+            return
+
         # ── Claude 재로그인 셀프서비스 (macOS) ──
         # (a) 재로그인 진행 중 + 유저가 코드를 붙여넣음 → Claude 로 보내지 않고 로그인 프로세스에 주입
         from daemon import relogin
-        if relogin.is_pending() and relogin.looks_like_code(text):
+        if relogin.is_pending() and relogin.looks_like_code(text) and not _company_member:
             res = relogin.submit_code(text)
             if res.get("ok"):
                 self.reply("코드를 확인하고 있어요...", reply_to=[msg_id], project=project)
@@ -751,6 +771,13 @@ class Worker(threading.Thread):
         text = (m.get("text") or "").strip()
         if not _plain_chat_text(text):
             return False
+        from daemon import member_gate, read_guard
+        if member_gate.is_company_member(m):
+            if member_gate.blocked_notice(text):
+                return False   # 막힌 명령은 평소 경로가 안내한다
+            read_guard.note_member(project)
+            if read_guard.guarded(project) and not getattr(live, "guarded", False):
+                return False   # 막이 없이 돌고 있는 턴에 직원의 글을 넣지 않는다 — 다음 턴부터 막이 안에서 돈다
         files = m.get("files", [])
         paths, ephemeral = resolve_files(files) if files else ([], [])
         if not text and not paths:

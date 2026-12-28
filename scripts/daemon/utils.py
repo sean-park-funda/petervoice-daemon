@@ -240,4 +240,8 @@ def with_sender(msg: dict, text: str) -> str:
         return text
     if msg.get("from_user_id") in (None, msg.get("user_id")):
         return text
-    return f"[팀원 {_SENDER_RE.sub('', name)[:40]} 님이 보낸 메시지]\n{text}"
+    head = f"[팀원 {_SENDER_RE.sub('', name)[:40]} 님이 보낸 메시지]"
+    from daemon import member_gate
+    if member_gate.is_company_member(msg):   # 기업용 회사의 직원 — 비서가 대신 해 주면 안 되는 일을 같이 알린다 (2026-12-28)
+        head += f"\n{member_gate.SENDER_RULE}"
+    return f"{head}\n{text}"

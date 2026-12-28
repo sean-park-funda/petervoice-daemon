@@ -55,6 +55,7 @@ import model_families  # scripts/ 바로 아래 — 종류 이름 → 실제 버
 from daemon.models import resolve_claude, resolve_codex
 from daemon import codex_seats
 from daemon import live_turns
+from daemon import read_guard
 from daemon.dispatch import is_automatic
 from daemon.prompts import get_prompt_file, build_system_prompt, build_connected_services_note, apply_roster_placeholder
 
@@ -558,7 +559,7 @@ def _run_claude(
         # (2026-11-16, utils 참조). 실패할 때마다 업데이터를 깨워 복구를 당긴다 (2026-12-05).
         proc = popen_retry_missing_binary(
             lambda c: subprocess.Popen(
-                c,
+                read_guard.wrap(c, project, project_dir, claude_env),   # 개인정보 폴더 막이 — 설정이 없으면 c 그대로
                 stdin=subprocess.PIPE if _stream_in else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -588,6 +589,7 @@ def _run_claude(
                 _live_ctx["cancelled"] += _prev_live.cancelled()
                 live_turns.unregister(project, _prev_live)
             _live = live_turns.LiveTurn(project, proc, logger)
+            _live.guarded = list(proc.args)[0] == read_guard.SANDBOX_EXEC   # 막이 안에서 도는 턴인가 — 직원 글은 여기에만 넣는다
             _live.base_auto = bool(_live_ctx.get("base_auto"))
             if _prev_live is not None:
                 # 재시도 — 턴은 하나다. 시작 시각과 「이미 읽힌 것」의 집계를 물려받는다(못 읽힌 것은 아래에서 다시 넣으며 센다).
@@ -1853,7 +1855,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             codex_env["OPENAI_API_KEY"] = openai_key
 
         proc = subprocess.Popen(
-            cmd,
+            read_guard.wrap(cmd, project, project_dir, codex_env),
             stdin=subprocess.PIPE if feed_ctx else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -2242,7 +2244,7 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
         add_sbin_path(gemini_env)
 
         proc = subprocess.Popen(
-            cmd,
+            read_guard.wrap(cmd, project, project_dir, gemini_env),
             stdin=subprocess.PIPE if feed_stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
