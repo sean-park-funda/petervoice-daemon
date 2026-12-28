@@ -160,6 +160,66 @@ with tempfile.TemporaryDirectory() as td:
         rg.note_member("branch:1719")
         r, _, _ = run("cat branches/1713-정산서/a.txt; cat branches/1717-씬/a.txt", "branch:1719", str(home / "ba"))
         check("자기 폴더가 없는 방도 막힌다", r.stdout == "1717-씬", r.stdout + r.stderr)
+        # ── 방이 도는 폴더와 자료 폴더가 다른 회사 (BA엔터 모양) — 방마다 여는 표
+        import sqlite3
+        keep = conf.read_text()
+        w = home / "ba-work"
+        for d in ("workbench-data/BA-1", "workbench-data/BA-2", "workbench-data/BA-3", "docs/ba-enter/01-정산서", "docs/ba-enter/02-고용보험",
+                  "docs/ba-enter/09-자동화-작업대", "docs/기타", "branches/1713-a", "branches/1717-b", "branches/1715-c/branches/1716-d"):
+            (w / d).mkdir(parents=True)
+            (w / d / "a.txt").write_text(d)
+        (w / "docs/ba-enter/00-공통-기준서.md").write_text("공통")
+        (w / "workbench-data/agent-key.txt").write_text("키")
+        db = w / "workbench-data/chat.db"
+        c0 = sqlite3.connect(db)
+        c0.execute("create table t(x)")
+        c0.commit()
+        c0.close()
+        for f in (w, w / "branches/1713-a"):
+            (logs / slug(f)).mkdir(parents=True)
+            (logs / slug(f) / "s.jsonl").write_text("log")
+        wd, ba = f"{w}/workbench-data", f"{w}/docs/ba-enter"
+        table = {"private": [wd, ba, f"{w}/branches/1713-a"], "open_rooms": ["branch:1712"], "private_logs": [str(w)],
+                 "rooms": ["branch:1713", "branch:1717", "branch:1715", "branch:1721"],
+                 "allow": {"*": [f"{ba}/00-공통-기준서.md", f"{ba}/09-자동화-작업대", f"{wd}/agent-key.txt", str(db)],
+                           "branch:1713": [f"{wd}/BA-1", f"{ba}/01-정산서", f"{wd}/BA-2"], "branch:1715": [f"{wd}/BA-3"]}}
+        conf.write_text(json.dumps(table, ensure_ascii=False))
+        reads = f"for f in {wd}/BA-1/a.txt {wd}/BA-2/a.txt {wd}/BA-3/a.txt {ba}/01-정산서/a.txt {ba}/02-고용보험/a.txt {ba}/09-자동화-작업대/a.txt " \
+                f"{ba}/00-공통-기준서.md {wd}/agent-key.txt {w}/docs/기타/a.txt {w}/branches/1713-a/a.txt; do cat $f 2>/dev/null >&2 && printf 1 || printf 0; done"
+        r, _, _ = run(reads, "branch:1713", str(w / "branches/1713-a"))
+        check("표: 1번 방은 자기 자료 · 표에 적힌 남의 자료 · 공통만", r.stdout == "1101011111", r.stdout)
+        r, _, _ = run(reads, "branch:1717", str(w / "branches/1717-b"))
+        check("표에 줄이 없는 방은 공통만", r.stdout == "0000011110", r.stdout)
+        rg._lookup_uppers = lambda p: ["branch:1715"] if p == "branch:1716" else []
+        rg._uppers.clear()
+        r, _, _ = run(reads, "branch:1716", str(w / "branches/1715-c/branches/1716-d"))
+        check("하위 방은 윗방의 줄을 물려받는다", r.stdout == "0010011110", r.stdout)
+        rg._lookup_uppers = lambda p: []
+        r, _, _ = run(f"ls {wd}; ls {ba}; echo x > {wd}/BA-3/new; echo ok > {wd}/BA-1/new && cat {wd}/BA-1/new; realpath {wd}/BA-1/a.txt >/dev/null && echo real",
+                      "branch:1713", str(w / "branches/1713-a"))
+        check("막은 폴더의 목록은 안 보이고, 자기 자료에는 쓰고, 실제 경로 확인은 된다", r.stdout == "ok\nreal\n" and not (w / "workbench-data/BA-3/new").exists(), r.stdout + r.stderr)
+        for mode in ("delete", "wal"):
+            r, _, _ = run(f"/usr/bin/python3 -c \"import sqlite3; c=sqlite3.connect('{db}'); c.execute('pragma journal_mode={mode}'); c.execute('insert into t values(1)'); c.commit(); print(c.execute('select count(*) from t').fetchone()[0])\"",
+                          "branch:1717", str(w / "branches/1717-b"))
+            check(f"공통으로 연 DB 에 쓴다({mode})", r.returncode == 0 and r.stdout.strip() in ("1", "2"), r.stdout + r.stderr)
+        r, _, _ = run(f"cat '{logs}/{slug(w)}/s.jsonl' '{logs}/{slug(w / 'branches/1713-a')}/s.jsonl'", "branch:1717", str(w / "branches/1717-b"))
+        check("프로젝트 폴더에서 돈 방들의 대화 기록(private_logs)과 1번 방의 기록은 막힌다", r.stdout == "" and r.stderr.count("not permitted") == 2, r.stdout + r.stderr)
+        r, _, _ = run(f"cat '{logs}/{slug(w)}/s.jsonl'; cat {wd}/BA-1/a.txt", "branch:1721", str(w))
+        check("자기 폴더가 없는 방: 자기 기록은 열리고 자료는 막힌다", r.stdout == "log", r.stdout + r.stderr)
+        r, _, _ = run(f"mv {wd}/BA-1 {w}/x; mv {wd} {w}/y; ln -s {wd}/BA-3 {wd}/BA-1/link; cat {wd}/BA-1/link/a.txt", "branch:1713", str(w / "branches/1713-a"))
+        check("연 폴더를 통해 옆 폴더로 새지 않는다", r.stdout == "" and (w / "workbench-data/BA-3").is_dir() and (w / "workbench-data/BA-1").is_dir(), r.stdout + r.stderr)
+        # 점검 도구
+        chk = subprocess.run([sys.executable, str(ROOT / "read_guard_check.py"), "--conf", str(conf), "--config-dir", str(ddir), "branch:1713", "branch:1717",
+                              "--cwd", f"branch:1713={w}/branches/1713-a", "--cwd", f"branch:1717={w}/branches/1717-b"], capture_output=True, text=True)
+        check("점검 도구: 방별 표", chk.returncode == 0 and "BA-1, BA-2, agent-key.txt, chat.db" in chk.stdout and chk.stdout.count("■") == 2, chk.stdout + chk.stderr)
+        for why, bad in (("전체를 여는 *", {**table, "allow": {"*": [str(w)]}}), ("상대 경로", {**table, "allow": {"branch:1713": ["BA-1"]}}), ("목록이 아님", {**table, "allow": ["x"]})):
+            conf.write_text(json.dumps(bad, ensure_ascii=False))
+            try:
+                rg.wrap(cmd, "branch:1713", str(w / "branches/1713-a"), dict(env))
+                check(f"틀린 표({why}): 돌리지 않는다", False)
+            except rg.ReadGuardError:
+                check(f"틀린 표({why}): 돌리지 않는다", True)
+        conf.write_text(keep)
         # 실행 파일이 없을 때 · 덜 깔렸을 때는 Popen 과 같은 오류
         for name, body, want in (("missing", None, 2), ("broken", "plain text", 8)):
             p = home / name
