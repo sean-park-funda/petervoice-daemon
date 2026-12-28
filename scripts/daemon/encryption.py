@@ -4,7 +4,7 @@ import os
 import base64
 import stat
 
-from daemon.globals import logger
+from daemon.globals import DAEMON_DIR, logger
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -13,7 +13,7 @@ except ImportError:
     _HAS_CRYPTO = False
     logger.warning("[encryption] cryptography package not installed — encryption disabled")
 
-DEFAULT_KEY_PATH = os.path.join(os.path.expanduser("~"), ".claude-daemon", "encryption.key")
+DEFAULT_KEY_PATH = str(DAEMON_DIR / "encryption.key")
 IV_SIZE = 12
 KEY_BIT_LENGTH = 256
 

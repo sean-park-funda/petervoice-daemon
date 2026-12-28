@@ -7,7 +7,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from daemon.globals import DOWNLOADS_DIR, logger
+from daemon.globals import DAEMON_DIR, DOWNLOADS_DIR, logger
 
 
 # 실행 파일이 '교체되는 중이거나 덜 깔린' 상태에서 나는 오류 — 기다리면 풀릴 수 있다.
@@ -163,7 +163,7 @@ def count_dirty_files(project_dir: str | None) -> int | None:
 
 
 # ── 강제중단 마크 (D6): 강제 킬로 끝난 프로젝트는 다음 턴에 상태확인 가드를 1회 주입 ──
-_INTERRUPTED_PATH = Path.home() / ".claude-daemon" / "interrupted_projects.json"
+_INTERRUPTED_PATH = DAEMON_DIR / "interrupted_projects.json"
 
 
 def mark_interrupted(project: str):

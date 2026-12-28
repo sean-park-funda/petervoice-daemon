@@ -112,7 +112,7 @@ def _parse_mentioned_experts(critic_response: str, all_experts: list[str]) -> li
 def _run_claude_once(prompt: str, system_prompt: str, cwd: str, room: str) -> str:
     """단일 Claude CLI 호출 (세션 없이)."""
     prompt_file = PROMPTS_DIR / f"_summon_sys_{threading.current_thread().name}.md"
-    prompt_file.write_text(system_prompt, encoding="utf-8")
+    prompt_file.write_text(read_guard.with_note(system_prompt, room), encoding="utf-8")
 
     cmd = [
         CLAUDE_CMD, "-p",

@@ -1009,6 +1009,9 @@ def _ensure_launchd_exit_timeout():
 
 def main():
     setup_logging()
+    if g.MEMBER_SPACE:   # 직원 개인 공간의 하위 프로세스 (daemon/member_spaces.py)
+        from daemon.member_spaces import child_main
+        return child_main()
     logger.info("=" * 60)
     version = _get_git_version()
     logger.info(f"Claude Daemon starting... (version: {version})")
@@ -1097,6 +1100,13 @@ def main():
         # Heartbeat thread
         HeartbeatThread().start()
         logger.info("HeartbeatThread started")
+
+        # 직원 개인 공간 — 서버가 「이 회사는 개인 공간을 돌린다」고 할 때만 일한다(그 전에는 요청도 보내지 않는다)
+        member_spaces = None
+        if not is_device and not g.IS_WINDOWS:
+            from daemon.member_spaces import MemberSpaces
+            member_spaces = MemberSpaces()
+            member_spaces.start()
 
         # Manager thread
         mgr_config = config.get("manager", {})

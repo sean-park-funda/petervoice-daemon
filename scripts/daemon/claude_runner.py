@@ -157,6 +157,8 @@ def _trigger_relogin(project: str, config_dir: str | None = None) -> str:
     macOS 전용 — Windows 는 기존 수동 안내 유지."""
     # 이 턴은 실제 답 없이 끝난다 — 외부 relay 로 온 글이면 워커가 보낸 쪽에 알린다 (external_notice.py)
     external_notice.mark_dead_end("auth")
+    if g.MEMBER_SPACE:
+        return "회사 클로드의 로그인이 풀려 답하지 못했습니다. 회사 관리자에게 알려 주세요."
     if IS_WINDOWS:
         return "(Claude 인증이 만료되었습니다. 관리자에게 재로그인을 요청해주세요.)"
     # 카드 823(2026-11-18): 터미널 전용 폴더(팀원 방)는 엔진을 부르지 않고 터미널 안내문만 돌려준다.
@@ -245,7 +247,7 @@ def build_project_prompt(project: str) -> str:
             common_prompt = common_prompt.replace("{동적으로 키 목록 삽입}", key_list)
 
     global_wiki = ""
-    if not is_demo:
+    if not is_demo and not g.MEMBER_SPACE:   # 회사 전 프로젝트의 색인이다 — 직원 개인 공간에는 넣지 않는다
         global_wiki_path = Path.home() / ".claude-daemon" / "global-graph" / "wiki" / "index.md"
         if global_wiki_path.exists():
             try:
@@ -397,6 +399,8 @@ def _run_claude(
         cmd.extend(["--input-format", "stream-json", "--replay-user-messages"])
     if not is_demo:
         cmd.append("--dangerously-skip-permissions")
+    if g.MEMBER_SPACE:   # 회사 계정에 붙은 MCP 서버 · 회사 설정(훅 · 플러그인)은 쓰지 않는다
+        cmd.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'])
 
     settings_project = real_project if (is_branch or is_kanban) else project
     proj_settings = _fetch_project_settings(settings_project)
@@ -590,7 +594,7 @@ def _run_claude(
                 _live_ctx["cancelled"] += _prev_live.cancelled()
                 live_turns.unregister(project, _prev_live)
             _live = live_turns.LiveTurn(project, proc, logger)
-            _live.guarded = list(proc.args)[0] == read_guard.SANDBOX_EXEC   # 막이 안에서 도는 턴인가 — 직원 글은 여기에만 넣는다
+            _live.guarded = read_guard.full(list(proc.args))   # 막이 안에서 도는 턴인가 — 직원 글은 여기에만 넣는다
             _live.base_auto = bool(_live_ctx.get("base_auto"))
             if _prev_live is not None:
                 # 재시도 — 턴은 하나다. 시작 시각과 「이미 읽힌 것」의 집계를 물려받는다(못 읽힌 것은 아래에서 다시 넣으며 센다).

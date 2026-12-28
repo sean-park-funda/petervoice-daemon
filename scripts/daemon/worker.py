@@ -183,8 +183,8 @@ class Worker(threading.Thread):
             "active_projects": projects_list,
             "version": g.DAEMON_VERSION,   # 데몬 git HEAD — stale 고객 식별용
             # 웹 헤더 Codex 선택지 활성화 여부. 기본 ~/.codex 에 로그인이 없어도 좌석 지도에 로그인된 좌석이 있으면 돈다(2026-11-27)
-            "codex_available": g.detect_codex_available(seat_login=codex_seats.any_logged_in),
-            "gemini_available": g.detect_gemini_available(),  # 제3 엔진(Gemini CLI) 설치+키 여부 (2026-10-14)
+            "codex_available": not g.MEMBER_SPACE and g.detect_codex_available(seat_login=codex_seats.any_logged_in),
+            "gemini_available": not g.MEMBER_SPACE and g.detect_gemini_available(),  # 제3 엔진(Gemini CLI) 설치+키 여부 (2026-10-14)
             # 실행 중인 턴에 메시지를 받는 데몬인가 — 웹이 음성 「지금 말하기」 문구를 이 값으로 가른다 (2026-11-30)
             "mid_turn_input": live_turns.enabled(config, g.IS_WINDOWS),
         }
@@ -239,7 +239,7 @@ class Worker(threading.Thread):
             return
 
         _bundle = f" (묶음 {len(turn_ids)}건: {','.join('#' + str(i) for i in turn_ids)})" if len(turn_ids) > 1 else ""
-        logger.info(f"[{self.bot_name}] msg #{msg_id}{_bundle}: project={project}, text={text[:80]}, files={len(downloaded_paths)}")
+        logger.info(f"[{self.bot_name}] msg #{msg_id}{_bundle}: project={project}, text={f'({len(text)}자)' if g.MEMBER_SPACE else text[:80]}, files={len(downloaded_paths)}")
 
         with active_projects_lock:
             active_projects.add(project)
@@ -248,12 +248,14 @@ class Worker(threading.Thread):
         # ── 기업용 회사의 직원이 보낸 글 (2026-12-28) — 데몬 명령은 관리자만, 방에는 읽기 막이 ──
         from daemon import member_gate, read_guard
         _company_member = member_gate.is_company_member(msg)
-        _notice = member_gate.blocked_notice(text) if _company_member else None
+        _notice = member_gate.own_space_notice(text) if g.MEMBER_SPACE else member_gate.blocked_notice(text) if _company_member else None
         if _notice:
             logger.info(f"[{self.bot_name}] company member {msg.get('from_user_id')} tried a daemon command in {project} — refused")
             self.reply(_notice, reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
+        if _company_member:
+            member_gate.note_staff()
         try:
             if _company_member and read_guard.note_member(project):
                 logger.info(f"[read-guard] {project} is guarded from now on (a company member wrote here)")
@@ -526,6 +528,8 @@ class Worker(threading.Thread):
             _kc = _fetch_kanban_card(int(project.split(":")[1]))
             _proj = _kc.get("project_id", "general") if _kc else "general"
         _engine = _branch_engine or _fetch_project_settings(_proj).get("engine") or "claude"
+        if g.MEMBER_SPACE:
+            _engine = "claude"   # 막이 · 열쇠가 클로드에 맞춰져 있고, 회사의 다른 엔진 로그인은 닫혀 있다
 
         # D10/D8: team branch with lazy import fallback
         try:
@@ -536,7 +540,7 @@ class Worker(threading.Thread):
 
         _check_project = _proj
         _branch_id = int(project.split(":")[1]) if project.startswith("branch:") else None
-        _is_team = is_team_project(_check_project)
+        _is_team = not g.MEMBER_SPACE and is_team_project(_check_project)
 
         is_timeout_followup = msg.get("_is_timeout_followup", False)
 
@@ -776,6 +780,7 @@ class Worker(threading.Thread):
         if member_gate.is_company_member(m):
             if member_gate.blocked_notice(text):
                 return False   # 막힌 명령은 평소 경로가 안내한다
+            member_gate.note_staff()
             try:
                 read_guard.note_member(project)
                 closed = read_guard.guarded(project)

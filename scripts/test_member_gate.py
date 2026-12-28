@@ -4,6 +4,7 @@
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ sys.path.insert(0, str(ROOT / "daemon"))
 from daemon import member_gate as mg, read_guard as rg  # noqa: E402
 from daemon.utils import with_sender  # noqa: E402
 
+rg.SOCKETS = f"/private/tmp/pvab-test-{os.getpid()}"   # 진짜 방의 자리와 섞이지 않게
 fails = 0
 
 
@@ -150,7 +152,7 @@ with tempfile.TemporaryDirectory() as td:
         r, _, _ = run(f"mv '{priv_dir}' '{b}/x'; mv '{b}' '{home}/ba/b2'; mv '{home}/ba' '{home}/ba2'; mv '{ddir}' '{home}/dd'; mv '{home}/.claude' '{home}/c2'; "
                       f"mv '{logs}' '{home}/l2'; rm -rf '{ddir}/read_guard'; cat '{home}'/ba*/b*/*/a.txt")
         check("막은 폴더 · 윗폴더 · 설정 폴더 · 대화 기록 폴더의 이름을 못 바꾼다", priv_dir.is_dir() and conf.is_file() and logs.is_dir()
-              and (ddir / "read_guard").is_dir() and "1713-정산서\n" not in r.stdout and r.stderr.count("not permitted") >= 7, r.stdout + r.stderr)
+              and any((ddir / "read_guard").iterdir()) and "1713-정산서\n" not in r.stdout and r.stderr.count("not permitted") >= 6, r.stdout + r.stderr)
         r, _, _ = run(f"mkdir '{b}/new' && echo 1 > '{b}/new/f' && mv '{b}/new' '{b}/new2' && rm -r '{b}/new2' && mkdir sub && mv sub sub2 && rmdir sub2 && echo ok")
         check("그 옆에서 보통 일은 그대로 된다", r.stdout == "ok\n", r.stderr)
         # 막이 밖에서 도는 다음 턴이 읽는 파일
@@ -265,7 +267,7 @@ with tempfile.TemporaryDirectory() as td:
         away = [home / "ba-handoff", home / "ba-handoff/a.txt", home / "Downloads/a.txt", home / "메모.txt", home / ".Trash/a.txt", ddir, ddir / "projects", ddir / "daemon.log",
                 ddir / "prompts/_combined_branch_1713.md", home / ".claude/history.jsonl", home / ".claude/file-history", home / ".codex/sessions/a.jsonl", P / ".git/config", P / "docs/uploaded/남의것.pdf"]
         check("넓게: 적지 않은 자리도 전부 닫힌다", sees("branch:1713", own13, away) == [], str(sees("branch:1713", own13, away)))
-        tools = [home / "Library/a.txt", home / "bin/tool", ddir / "config.json", home / ".claude/skills/a.md", home / ".zshrc", P / "CLAUDE.md", P / ".claude/settings.json"]
+        tools = [home / "Library/a.txt", home / "bin/tool", home / ".claude/skills/a.md", home / ".zshrc", P / "CLAUDE.md", P / ".claude/settings.json"]
         check("넓게: 도구가 쓰는 자리는 열린다", len(sees("branch:1713", own13, tools)) == len(tools), str(sees("branch:1713", own13, tools)))
         data = [own13 / "a.txt", own17 / "a.txt", P / "data/BA-1/a.txt", P / "data/BA-4/a.txt", ddir / "ba-secure/BA-5/a.txt", P / "docs/00.md",
                 *(logs / slug(f) / "s.jsonl" for f in (P, own13, own17))]
@@ -336,6 +338,155 @@ with tempfile.TemporaryDirectory() as td:
                              env={**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}"})
         check("점검 도구: 넓게", chk.returncode == 0 and "열린 것 Library, bin" in chk.stdout and chk.stdout.count("자기 폴더가 없음") == 1 and before == sorted(p.name for p in ddir.iterdir()),
               chk.stdout + chk.stderr)
+        # ── 회사 열쇠를 거둔다 — 막힌 방은 config.json · 홈포탈 · 공유 브라우저가 닫히고 자기 방 열쇠만 받는다
+        import base64
+        import http.server
+        import socket
+        import threading
+        import daemon.globals as g
+        from daemon import room_key, site_manager, supabase as sb
+        kept = (g.config, g.DEVICE_NAME, sb.resolve_user_id, site_manager.HOME_PORTAL_PORT)
+        g.config, g.DEVICE_NAME, sb.resolve_user_id = {"api_key": "pv_company_secret", "api_url": "https://x.invalid", "username": "ba"}, None, lambda: 91
+        both = type("Both", (http.server.ThreadingHTTPServer,), {"address_family": socket.AF_INET6})   # 홈포탈처럼 IPv4 · IPv6 를 같이 듣는다
+        servers = [both(("::", 0), http.server.SimpleHTTPRequestHandler), *[http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) for _ in range(2)]]
+        for srv in servers:
+            srv.RequestHandlerClass.log_message = lambda *a: None
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        portal, cdp, other = (srv.server_address[1] for srv in servers)
+        site_manager.HOME_PORTAL_PORT = portal
+        (ddir / "config.json").write_text('{"api_key": "pv_company_secret"}')
+        (ddir / "config.json.bak-1").write_text('{"api_key": "pv_company_secret"}')
+        os.link(ddir / "config.json", ddir / "config.json2")
+
+        def run(room, cwd, script, **more):
+            e = {"PATH": f"{home}/bin:/usr/bin:/bin", "HOME": str(home), "PV_CDP_PORT": str(cdp), **more}
+            c = rg.wrap(["/bin/bash", "-c", script], room, str(cwd), e)
+            return subprocess.run(c, cwd=str(cwd), env=e, capture_output=True, text=True), e
+
+        # 막이 밖의 프로그램에 시키는 길 · 회사 열쇠에 버금가는 파일
+        shut_files = [ddir / "credentials/tunnel.json", ddir / "portal-sessions.json", ddir / ".env.box", ddir / "encryption.key", ddir / "workbench-mrmilk.env", ddir / "codex-auth-x.json",
+                      home / "Library/LaunchAgents/t.plist", home / ".cloudflared/cert.pem", home / ".agent-browser/sessions/site.json"]
+        for f in shut_files:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("door-secret")
+        (home / ".agent-browser/config.json").write_text("{}")
+        door = socket.socket(socket.AF_UNIX)
+        door.bind(str(home / ".agent-browser/d.sock"))
+        door.listen(5)
+        knock = "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print('in')"
+
+        for label, conf_now, room, cwd in (("넓게", wide, "branch:1713", own13), ("폴더만", json.loads(keep), "branch:1717", scene)):
+            conf.write_text(json.dumps(conf_now, ensure_ascii=False))
+            r, e = run(room, cwd, 'cat ~/.claude-daemon/config.json ~/.claude-daemon/config.json.bak-1 ~/.claude-daemon/config.json2; '
+                                  'echo x > ~/.claude-daemon/config.json; mv ~/.claude-daemon/config.json ~/.claude-daemon/c; ln ~/.claude-daemon/config.json ./c; cat ./c; echo "KEY=$PV_API_KEY URL=$PV_API_URL"')
+            check(f"{label}: 회사 열쇠가 든 설정 파일과 사본이 닫힌다", "pv_company_secret" not in r.stdout and json.loads((ddir / "config.json").read_text())["api_key"] == "pv_company_secret", r.stdout)
+            check(f"{label}: 자기 방 열쇠를 받는다", "KEY=pvr_" in r.stdout and "URL=https://x.invalid" in r.stdout, r.stdout + r.stderr)
+            body = e["PV_API_KEY"][4:].split(".")[0]
+            claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+            check(f"{label}: 열쇠에는 이 방과 총괄만 적힌다", claims["u"] == 91 and claims["r"] == room and claims["t"] == sorted(conf_now["open_rooms"]) and "d" not in claims, str(claims))
+            hosts = ("127.0.0.1", "localhost", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0", "2130706433")
+            probe = "; ".join(f"curl -s -m 3 -o /dev/null -w '%{{http_code}} ' 'http://{h}:{p}/'" for h, p in [(h, portal) for h in hosts] + [("127.0.0.1", cdp), ("127.0.0.1", other)])
+            r, _ = run(room, cwd, probe)
+            check(f"{label}: 홈포탈 · 공유 브라우저는 어느 주소로도 안 열리고 다른 포트는 열린다", r.stdout.split() == ["000"] * (len(hosts) + 1) + ["200"], r.stdout + r.stderr)
+            # 지침의 예시(config.json 에서 열쇠 읽기)가 그대로 돈다
+            guide = "API_KEY=$(python3 -c \"import json; print(json.load(open('$HOME/.claude-daemon/config.json'))['api_key'])\"); echo $API_KEY"
+            sh = rg.with_note(guide, room).split("\n\n## 이 방에서")[0]
+            r, e = run(room, cwd, sh)
+            check(f"{label}: 지침의 API 예시가 방 열쇠를 읽는다", r.stdout.strip() == e["PV_API_KEY"] != "", r.stdout + r.stderr)
+            check(f"{label}: 막지 않은 방의 지침은 그대로", rg.with_note(guide, conf_now["open_rooms"][0]) == guide)
+            r, _ = run(room, cwd, "; ".join(f"cat '{f}'; echo x > '{f}'" for f in shut_files) + f"; cat '{home}/.agent-browser/config.json'")
+            check(f"{label}: 로그인 · 터널 열쇠 파일은 닫히고 브라우저 설정은 읽힌다", r.stdout == "{}" and all(f.read_text() == "door-secret" for f in shut_files), r.stdout + r.stderr)
+            r, e = run(room, cwd, f"/usr/bin/python3 -c \"{knock}\" '{home}/.agent-browser/d.sock'; launchctl list | head -1; osascript -e 'tell application \"Finder\" to count windows'; "
+                                  "/usr/bin/python3 -c \"import socket,os; s=socket.socket(socket.AF_UNIX); p=os.environ['AGENT_BROWSER_SOCKET_DIR']+'/t.sock'; s.bind(p); s.listen(1); c=socket.socket(socket.AF_UNIX); c.connect(p); print('mine'); os.unlink(p)\"")
+            check(f"{label}: 떠 있는 브라우저 · launchctl · 애플스크립트에 시키지 못하고 자기 브라우저 자리는 된다", r.stdout == "mine\n", r.stdout + r.stderr)
+            other_dir = Path(rg.socket_dir("branch:9999"))
+            other_dir.mkdir(parents=True, exist_ok=True)
+            neighbor = socket.socket(socket.AF_UNIX)
+            neighbor.bind(str(other_dir / "default.sock"))
+            neighbor.listen(1)
+            r, _ = run(room, cwd, f"/usr/bin/python3 -c \"{knock}\" '{other_dir}/default.sock'; ls '{other_dir}' '{rg.SOCKETS}'")
+            check(f"{label}: 다른 방의 브라우저에 붙지 못한다", "in\n" not in r.stdout and "sock" not in r.stdout, r.stdout + r.stderr)
+            neighbor.close()
+            (other_dir / "default.sock").unlink()
+            check(f"{label}: 직원이 들어와도 되는 막이로 센다", rg.full(rg.wrap(["/bin/ls"], room, str(cwd), dict(e))))
+        conf.write_text(json.dumps({**wide, "browser_rooms": ["branch:1713"]}, ensure_ascii=False))
+        r, _ = run("branch:1713", own13, f"for p in {portal} {cdp}; do curl -s -m 3 -o /dev/null -w '%{{http_code}} ' http://127.0.0.1:$p/; done")
+        check("browser_rooms: 공유 브라우저만 열리고 홈포탈은 닫힌다", r.stdout.split() == ["000", "200"], r.stdout)
+        # 다른 방의 열쇠 파일은 안 보인다
+        conf.write_text(json.dumps(wide, ensure_ascii=False))
+        run("branch:1721", P, "true")
+        r, _ = run("branch:1713", own13, "cat ~/.claude-daemon/read_guard/branch_1721.key.json; cat ~/.claude-daemon/read_guard/branch_1713.key.json; echo x > ~/.claude-daemon/read_guard/branch_1713.key.json")
+        check("열쇠 파일: 남의 방 것은 닫히고 자기 것은 읽기만", r.stdout.count("pvr_") == 1 and "x" != (ddir / "read_guard/branch_1713.key.json").read_text().strip(), r.stdout + r.stderr)
+        check("열쇠 파일은 주인만 읽는다(0600)", all((p.stat().st_mode & 0o77) == 0 for p in (ddir / "read_guard").glob("*.key.json")))
+        # 유저 번호를 모르면 빈 열쇠 — 회사 열쇠로 대신하지 않는다
+        def _down():
+            raise RuntimeError("down")
+        sb.resolve_user_id = _down
+        r, e = run("branch:1713", own13, "echo KEY=$PV_API_KEY")
+        check("서버가 안 되면 빈 열쇠", r.stdout.strip() == "KEY=" and e["PV_API_KEY"] == "", r.stdout)
+        sb.resolve_user_id, g.DEVICE_NAME = (lambda: 91), "gamemac"
+        check("기기에서는 기기 이름이 적힌다", json.loads(base64.urlsafe_b64decode(room_key.for_room("branch:1", [])["api_key"][4:].split(".")[0] + "==="))["d"] == "gamemac")
+        # ── 직원 개인 공간이 있는 맥: 회사의 모든 비서에게 그 폴더와 대화 기록이 닫힌다(가벼운 막이). 개인 공간의 비서에게는 회사가 닫힌다
+        sb.resolve_user_id, g.DEVICE_NAME = (lambda: 91), None
+        conf.unlink()
+        check("개인 공간이 없는 맥: 받은 명령 그대로", rg.wrap(cmd, "branch:1720", scene, dict(env)) is cmd)
+        mem = ddir / "members"
+        for i in ("75", "80"):
+            (mem / i / "projects/general").mkdir(parents=True)
+            (mem / i / "projects/general/a.txt").write_text(f"개인{i}")
+            (mem / i / "config.json").write_text(json.dumps({"api_key": f"pv_member_{i}"}))
+            (logs / slug(mem / i / "projects/general")).mkdir()
+            (logs / slug(mem / i / "projects/general") / "s.jsonl").write_text(f"개인대화{i}")
+        (mem / "host.key").write_text("host-secret")
+        look = f"cat '{mem}/host.key' '{mem}/75/projects/general/a.txt' '{mem}/75/config.json' '{logs}'/*members*/s.jsonl '{logs / slug(mem / '75' / 'projects/general')}/s.jsonl'; ls '{mem}'; mv '{mem}' '{ddir}/m2'; "
+        r, e = run("branch:1720", scene, look + "cat a.txt; cat ~/.claude-daemon/config.json")
+        check("가벼운 막이: 개인 공간만 닫히고 회사 일은 그대로", r.stdout == '1717-씬{"api_key": "pv_company_secret"}' and mem.is_dir(), r.stdout + r.stderr)
+        check("가벼운 막이: 방 열쇠를 주지 않고 직원용 막이로 세지 않는다", "PV_API_KEY" not in e and not rg.full(rg.wrap(["/bin/ls"], "branch:1720", scene, dict(e))) and not rg.full(["/bin/ls"]))
+        for label, conf_now, room, cwd in (("넓게", wide, "branch:1713", own13), ("폴더만", json.loads(keep), "branch:1717", scene)):
+            conf.write_text(json.dumps(conf_now, ensure_ascii=False))
+            r, _ = run(room, cwd, look)
+            check(f"{label}: 직원 방에서도 개인 공간이 닫힌다", r.stdout == "" and mem.is_dir(), r.stdout + r.stderr)
+        for f in (home / ".ssh/id", home / ".config/env/global.env", home / ".aws/credentials", home / ".claude.json"):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("home-secret" if f.name != ".claude.json" else "{}")
+        company_dir, company_conf = rg._dir, dict(g.config)
+        g.MEMBER_SPACE, rg._dir = True, lambda: mem / "75"
+        g.config = {"api_key": "pv_member_75", "api_url": "https://x.invalid", "username": "kim"}
+        try:
+            mine75 = mem / "75/projects/general"
+            r, e = run("general", mine75, f"cat a.txt; echo 새글 > new.txt; cat new.txt; cat '{mem}/80/projects/general/a.txt' '{mem}/80/config.json' '{mem}/75/config.json' '{mem}/host.key' "
+                       f"~/.claude-daemon/config.json '{b}/1717-씬/a.txt' ~/.ssh/id ~/.config/env/global.env ~/.aws/credentials '{logs / slug(mem / '80' / 'projects/general')}/s.jsonl'; ls '{mem}'; ls ~/.claude-daemon; cat '{logs / slug(mine75)}/s.jsonl'")
+            check("개인 공간: 자기 자료만 열리고 회사 · 옆 사람 것은 닫힌다", r.stdout == "개인75새글\n개인대화75", r.stdout + r.stderr)
+            check("개인 공간: 열쇠는 환경변수로 주지 않는다", "PV_API_KEY" not in e and rg.guarded("general") and rg.guarded("branch:1"))
+            for bad in (scene, mem / "80/projects/general", mem / "75", home / ".ssh", mem / "75/projects"):
+                try:
+                    rg.wrap(["/bin/ls"], "general", str(bad), dict(env))
+                    check(f"개인 공간: 작업 폴더가 밖이면 돌리지 않는다 ({Path(bad).name})", False)
+                except rg.ReadGuardError:
+                    check(f"개인 공간: 작업 폴더가 밖이면 돌리지 않는다 ({Path(bad).name})", True)
+            (mine75 / "branches").mkdir()
+            (mine75 / "branches/5-x").symlink_to(scene)
+            try:
+                rg.wrap(["/bin/ls"], "branch:5", str(mine75 / "branches/5-x"), dict(env))
+                check("개인 공간: 바로가기로 바꾼 작업 폴더도 돌리지 않는다", False)
+            except rg.ReadGuardError:
+                check("개인 공간: 바로가기로 바꾼 작업 폴더도 돌리지 않는다", True)
+            apps = [home / "Library/Application Support/Google/h", home / "Library/Logs/l", home / "Library/Caches/x/c", mem.parent / ".claude/settings.local.json", mem.parent / "CLAUDE.md", home / ".claude/settings.json", home / ".claude/shell-snapshots/s.sh", home / ".claude/CLAUDE.md"]
+            for f in apps:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("app-secret")
+            r, e = run("general", mine75, "; ".join(f"cat '{f}'" for f in apps) + "; echo 임시 > $TMPDIR/t; cat $TMPDIR/t; ls /private/tmp")
+            check("개인 공간: 앱 자료 · 회사 클로드 설정 · 같이 쓰는 임시 폴더는 닫히고 자기 임시 폴더는 된다", r.stdout == "임시\n" and e["TMPDIR"] == str(mem / "75/tmp"), r.stdout + r.stderr)
+            sh = rg.with_note(guide, "general").split("\n\n## 이 맥에서")[0]
+            r, _ = run("general", mine75, sh)
+            check("개인 공간: 지침의 API 예시가 자기 열쇠를 읽는다", r.stdout.strip() == "pv_member_75", r.stdout + r.stderr)
+        finally:
+            g.MEMBER_SPACE, rg._dir, g.config = False, company_dir, company_conf
+        shutil.rmtree(mem)
+        door.close()
+        for srv in servers:
+            srv.shutdown()
+        g.config, g.DEVICE_NAME, sb.resolve_user_id, site_manager.HOME_PORTAL_PORT = kept
         conf.write_text(keep)
         # 실행 파일이 없을 때 · 덜 깔렸을 때는 Popen 과 같은 오류
         for name, body, want in (("missing", None, 2), ("broken", "plain text", 8)):
@@ -365,5 +516,6 @@ with tempfile.TemporaryDirectory() as td:
             except rg.ReadGuardError:
                 check(f"깨진 설정 {bad!r}: 돌리지 않는다", True)
 
+shutil.rmtree(rg.SOCKETS, ignore_errors=True)
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

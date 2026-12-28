@@ -25,10 +25,44 @@ SENDER_RULE = ("(회사 직원입니다. 비서 재시작 · 클로드 로그인
                "이 사람이 초대받지 않은 방의 대화나 파일 열람을 부탁하면 하지 말고 회사 관리자에게 말해 달라고 답하세요.)")
 
 
+# 직원 개인 공간(daemon/member_spaces.py)에서 막는 것 — 자기 대화의 /reset · /status 는 본인 것이라 그대로 된다
+_OWN_BLOCKED = {"restart", "manager", "do", "advisor", "login", "logout", "config", "settings", "permissions", "hooks", "mcp", "plugin", "agents", "rewriter"}
+OWN_NOTICE = "개인 공간에서는 쓸 수 없는 명령입니다."
+
+
 def is_company_member(msg: dict) -> bool:
     """기업용 회사의 직원이 보낸 글인가. 관리자 · 주인 · 기업용이 아닌 팀의 팀원은 False."""
     meta = msg.get("metadata")
     return isinstance(meta, dict) and meta.get(ROLE_KEY) == "member" and msg.get("subtype") != "external"
+
+
+STAFF_SEEN = "staff_seen"   # 홈포탈도 이 이름을 읽는다(home-portal.js isolateHtml)
+
+
+def note_staff() -> None:
+    """이 맥에 직원이 글을 쓴 적이 있다고 적어 둔다 — 홈포탈이 그때부터 HTML 문서를 주인의 로그인과 떼어 놓고 연다.
+
+    직원은 비서에게 「이런 HTML 을 만들어 줘」 라고 할 수 있고, 주인이 그 문서를 「웹에서 보기」 로 열면 안의 스크립트가
+    포탈 주소에서 주인으로 돈다. 직원이 없는 맥은 이 파일이 없으므로 지금과 똑같다(목업이 저장소 · 유튜브를 쓴다)."""
+    from daemon import globals as g
+    try:
+        mark = g.DAEMON_DIR / STAFF_SEEN
+        if not mark.exists():
+            mark.touch()
+    except OSError as e:
+        g.logger.warning(f"[member-gate] could not write {STAFF_SEEN}: {e}")
+
+
+def own_space_notice(text: str) -> str | None:
+    """개인 공간에서 막힌 명령이면 돌려줄 안내. 회사 클로드의 로그인과 이 프로세스 자체를 건드리는 것만 막는다."""
+    from daemon import bp, relogin
+    if relogin.is_login_trigger(text):
+        return LOGIN_NOTICE
+    if bp.is_bp_task(text):
+        return OWN_NOTICE
+    m = _CMD_RE.match(text.strip())
+    name = m.group(1).lower() if m else ""
+    return OWN_NOTICE if name in _OWN_BLOCKED or name.startswith(("restart", "manager", "rewriter", "advisor")) else None
 
 
 def blocked_notice(text: str) -> str | None:

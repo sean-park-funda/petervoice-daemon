@@ -290,9 +290,30 @@ function apiSystem() {
 
 // ─── Git API Handlers ────────────────────────────────
 
+// ── 직원 개인 공간 = 회사 데몬 폴더의 members/ (데몬 daemon/member_spaces.py · read_guard.py) ──
+// 이 포탈은 같은 맥에서 온 요청을 주인으로 믿고, 회사 비서는 누구나 그 요청을 보낼 수 있다. 비서에게 닫아 둔 폴더를
+// 여기서 내주면 닫은 것이 아니므로, 누가 물어도 그 폴더는 읽지도 쓰지도 옮기지도 않는다. 폴더가 없는 맥은 아무것도 달라지지 않는다.
+const MEMBERS_DIR = path.join(CONFIG_DIR, "members");
+/**
+ * p 가 개인 공간 안인가. around = true 면 개인 공간을 품은 윗폴더도(통째로 복사 · 이동 · 삭제하는 길).
+ * 이름이 아니라 폴더의 번호(dev · ino)로 본다 — 맥에서는 같은 폴더를 대소문자 · 자모 분리 · /System/Volumes/Data/… 로도 부를 수 있다.
+ */
+function inMemberSpaces(p, around = false) {
+  const idOf = (f) => { try { const s = fs.statSync(f, { bigint: true }); return `${s.dev}:${s.ino}`; } catch { return null; } };
+  const root = idOf(MEMBERS_DIR);
+  if (!root) return fs.existsSync(MEMBERS_DIR);   // 있는데 못 읽으면 닫힌 쪽으로
+  const uppers = (f) => { const out = [f]; while (path.dirname(f) !== f) out.push(f = path.dirname(f)); return out; };
+  const real = realOf(p);
+  if (!real) return true;   // 끊긴 바로가기 — 쓰면 어디로 갈지 모른다
+  if (uppers(real).some((f) => idOf(f) === root)) return true;
+  const own = around ? idOf(real) : null;
+  return own !== null && uppers(realOf(MEMBERS_DIR) || MEMBERS_DIR).some((f) => idOf(f) === own);
+}
+
 function validateGitDir(dir) {
   // 보안: 허용된 프로젝트 디렉토리 하위만 접근 가능
   const resolved = path.resolve(dir);
+  if (inMemberSpaces(resolved)) return null;
   for (const projDir of PROJECTS_DIRS) {
     if (resolved.startsWith(path.resolve(projDir))) return resolved;
   }
@@ -501,7 +522,7 @@ function apiBrowse(relDir) {
     }
   }
 
-  if (!baseDir || !targetDir) {
+  if (!baseDir || !targetDir || inMemberSpaces(targetDir)) {
     return { error: relDir ? "디렉토리 없음" : "접근 불가 경로" };
   }
 
@@ -899,6 +920,7 @@ function publishUsername() {
 function execPublish(body) {
   const { project_id, project_dir } = body;
   if (!project_id || !project_dir) return { error: "project_id, project_dir 필수" };
+  if (inMemberSpaces(String(project_dir), true)) return { error: "접근 불가 경로" };
   return runPublishPy(String(project_id),
     ["publish", String(project_id), String(project_dir), "--username", publishUsername()], 600000);
 }
@@ -976,14 +998,15 @@ function realInside(root, target) {
 // "/x/docs-other") and, in tenant/cloud scope, really inside the scope root.
 function docsPathOk(base, full, tenant) {
   if (full !== base && !full.startsWith(withSep(base))) return false;
+  if (inMemberSpaces(full, true)) return false;
   return realInside(docsScopeRoot(base, tenant), full) && realInside(memberRootOf(tenant), full);
 }
 
 // fs.cpSync(recursive) merges into an existing destination and follows symlinks nested in it,
 // so every path the copy will write is checked, not only the top one.
 function copyDestOk(root, src, dst) {
-  if (!root) return true; // owner scope
-  if (!realInside(root, dst)) return false;
+  if (!root && !fs.existsSync(MEMBERS_DIR)) return true; // owner scope
+  if (inMemberSpaces(dst) || (root && !realInside(root, dst))) return false;
   let st;
   try { st = fs.lstatSync(src); } catch { return true; }
   if (!st.isDirectory()) return true;
@@ -992,6 +1015,7 @@ function copyDestOk(root, src, dst) {
 
 function validateDocsDir(dir, tenant) {
   const resolved = path.resolve(dir);
+  if (inMemberSpaces(resolved)) return null;
   if (CLOUD_MODE) {
     // 클라우드: 유저 워크스페이스 루트 하위만 허용.
     // 유저별 바인딩(본인 uid 폴더 강제)은 웹 프록시가 세션 기준으로 수행 — 여긴 2차 방어.
@@ -1072,6 +1096,7 @@ function apiDocsList(docsDir, tenant) {
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
         // tenant/cloud/member: a link that leaves the scope root is not listed (never stat it, never descend)
         if ((scopeRoot || memberRoot) && entry.isSymbolicLink() && !(realInside(scopeRoot, fullPath) && realInside(memberRoot, fullPath))) continue;
+        if (!entry.isFile() && inMemberSpaces(fullPath)) continue;
 
         if (entry.isDirectory()) {
           const folder = {
@@ -1190,6 +1215,24 @@ const MEMBER_ACTIVE_EXTS = new Set([
   ".xhtml", ".xht", ".shtml", ".svgz", ".xml", ".xsl", ".xslt", ".mht", ".mhtml",
 ]);
 
+// ── 직원이 일하는 맥에서는 HTML 문서를 주인의 로그인과 떼어 놓고 연다 (2026-12-28 기업용 3턴째) ──
+// 직원이 비서에게 시켜 만든 HTML 을 주인이 「웹에서 보기」 로 열면 안의 스크립트가 이 주소에서 주인으로 돈다.
+// 데몬이 직원의 글을 처음 받은 맥에만 staff_seen 을 남긴다(daemon/member_gate.py). 없는 맥은 전과 똑같이 연다.
+// sandbox 에 allow-same-origin 이 없어 쿠키 · 다른 문서에 닿지 못한다. 그 대신 브라우저 저장소가 막히므로(쓰면 화면이 멈춘다)
+// 열려 있는 동안만 기억하는 대역을 넣는다. 유튜브 · 지도처럼 안에 끼운 바깥 화면은 안 나올 수 있다.
+const STAFF_SEEN = path.join(CONFIG_DIR, "staff_seen");
+const HTML_SANDBOX = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads allow-pointer-lock";
+const STORAGE_STAND_IN = `<script>(function(){function S(){var m=new Map(),t={getItem:function(k){k=String(k);return m.has(k)?m.get(k):null},setItem:function(k,v){m.set(String(k),String(v))},removeItem:function(k){m.delete(String(k))},clear:function(){m.clear()},key:function(i){return Array.from(m.keys())[i]||null}};return new Proxy(t,{get:function(o,k){return k==="length"?m.size:k in o?o[k]:typeof k==="string"&&m.has(k)?m.get(k):undefined},set:function(o,k,v){m.set(String(k),String(v));return true},deleteProperty:function(o,k){m.delete(String(k));return true},has:function(o,k){return k in o||m.has(String(k))},ownKeys:function(){return Array.from(m.keys())},getOwnPropertyDescriptor:function(o,k){return m.has(String(k))?{value:m.get(String(k)),writable:true,enumerable:true,configurable:true}:undefined}})}["localStorage","sessionStorage"].forEach(function(n){try{window[n].length}catch(e){try{Object.defineProperty(window,n,{value:S(),configurable:true})}catch(e2){}}})})()</script>`;
+/** 문서가 적어 둔 글자 방식. 대역을 앞에 넣으면 <meta charset> 이 브라우저가 찾는 앞 1,024바이트 밖으로 밀리므로 머리말로 옮긴다 */
+const htmlCharset = (buf) => (/<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)/i.exec(buf.subarray(0, 4096).toString("latin1")) || [])[1];
+/** 대역을 <head>(없으면 <html> · doctype) 바로 뒤에 넣는다. 맨 앞에 넣으면 옛 방식(quirks)으로 그려진다 */
+function withStorageStandIn(buf) {
+  const head = buf.subarray(0, 65536).toString("latin1").replace(/<!--[\s\S]*?-->/g, (c) => " ".repeat(c.length));
+  const m = /<head(\s[^>]*)?>/i.exec(head) || /<html(\s[^>]*)?>/i.exec(head) || /<!doctype[^>]*>/i.exec(head);
+  const at = m ? m.index + m[0].length : 0;
+  return Buffer.concat([buf.subarray(0, at), Buffer.from(STORAGE_STAND_IN), buf.subarray(at)]);
+}
+
 // opts.range: 요청의 Range 헤더 (부분 전송 → PDF 첫 페이지·비디오 시크가 즉시 뜬다)
 // opts.download: true 면 Content-Disposition: attachment (브라우저가 곧장 디스크로 저장)
 // opts.tenant: 테넌트 요청이면 tenantFromReq(req) — 스코프 루트(실경로) 검사에 쓴다
@@ -1220,6 +1263,19 @@ function serveDocsFile(res, docsDir, filePath, opts = {}) {
       const name = path.basename(fullPath);
       const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
       headers["Content-Disposition"] = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+    }
+
+    if (/html/.test(mime) && !opts.download && fs.existsSync(STAFF_SEEN)) {
+      headers["Content-Security-Policy"] = HTML_SANDBOX;
+      headers["Cache-Control"] = "private, no-store"; // 표시가 생기기 전에 받아 둔 사본을 다시 쓰지 않게
+      if (stat.size <= 20 * 1024 * 1024) {
+        const raw = fs.readFileSync(fullPath), charset = htmlCharset(raw), page = withStorageStandIn(raw);
+        if (charset) headers["Content-Type"] = `${mime}; charset=${charset}`;
+        delete headers["Accept-Ranges"];
+        res.writeHead(200, { ...headers, "Content-Length": page.length });
+        res.end(page);
+        return;
+      }
     }
 
     const pipeRange = (start, end) => {
@@ -2184,6 +2240,7 @@ function apiDocsSearch(docsDir, query, tenant) {
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
         // tenant/cloud/member: never read through a link that leaves the scope root
         if ((scopeRoot || memberRoot) && entry.isSymbolicLink() && !(realInside(scopeRoot, fullPath) && realInside(memberRoot, fullPath))) continue;
+        if (!entry.isFile() && inMemberSpaces(fullPath)) continue;
 
         if (entry.isDirectory()) {
           scan(fullPath, relPath);

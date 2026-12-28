@@ -300,7 +300,7 @@ def run_kanban_claude(
         cmd.extend(["--model", model])
 
     # Build prompt file
-    combined = build_kanban_prompt(card)
+    combined = read_guard.with_note(build_kanban_prompt(card), f"kanban:{card_id}")
     prompt_file = PROMPTS_DIR / f"_kanban_{card_id}.md"
     prompt_file.write_text(combined, encoding="utf-8")
     cmd.extend(["--append-system-prompt-file", str(prompt_file)])
