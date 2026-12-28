@@ -247,6 +247,8 @@ config stream_input: 없음(기본) 또는 true
 | hard_timeout | 900초 (15분) | 절대 시간 제한 |
 | hard_timeout_with_tools | 1800초 (30분) | 툴 사용 시 확장 |
 
+코덱스 턴도 같다. 「도구를 썼는가」는 코덱스 `--json` 의 item 종류로 정하고(`_codex_tool_line`), 시작만 온 명령과 처음 보는 종류도 도구로 친다 — 0.180.0 에서 셸 명령의 이름이 `command` → `command_execution` 으로 바뀐 뒤 2026-12-29 까지 모든 코덱스 턴이 「도구 없음」으로 처리돼 900초에 끊기고 도구 줄도 채팅에 안 나왔다. 처음 보는 종류는 로그에 `Codex: unknown item type '…'` 으로 한 번 남는다. 시험은 `test_codex_tool_events.py`.
+
 ### 컨텍스트 오버플로 처리
 
 ```
