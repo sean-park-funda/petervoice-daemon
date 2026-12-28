@@ -269,6 +269,28 @@ with tempfile.TemporaryDirectory() as td:
         check("넓게: 적지 않은 자리도 전부 닫힌다", sees("branch:1713", own13, away) == [], str(sees("branch:1713", own13, away)))
         tools = [home / "Library/a.txt", home / "bin/tool", home / ".claude/skills/a.md", home / ".zshrc", P / "CLAUDE.md", P / ".claude/settings.json"]
         check("넓게: 도구가 쓰는 자리는 열린다", len(sees("branch:1713", own13, tools)) == len(tools), str(sees("branch:1713", own13, tools)))
+        # 홈의 숨은 파일 — 이름을 적지 않아도 닫힌다(12/28 #708 지적). 도구가 읽는 것만 열리고, CLI 의 상태 파일은 바꿔치기까지 된다
+        secret = [home / n for n in (".zsh_history", ".bash_history", ".netrc", ".회사 비밀값.json", ".zsh_sessions/s.history")]
+        for f in [*secret, home / ".claude.json", home / ".gitconfig", home / ".zcompdump-맥-5.9"]:
+            put(f, "숨은")
+        check("넓게: 홈의 숨은 파일은 닫힌다", sees("branch:1713", own13, secret) == [], str(sees("branch:1713", own13, secret)))
+        usable = [home / n for n in (".claude.json", ".gitconfig", ".zcompdump-맥-5.9", ".zshrc")]
+        check("넓게: 도구가 읽는 숨은 파일은 열린다", len(sees("branch:1713", own13, usable)) == len(usable), str(sees("branch:1713", own13, usable)))
+        r, _, _ = run(f"cd {home}; echo 새것 > .claude.json.tmp.1 && mv .claude.json.tmp.1 .claude.json; cat .claude.json; ln .zsh_history {own13}/h1; mv .netrc .config-x; mv .bash_history {own13}/h2; cp .zsh_history {own13}/h3; "
+                      f"ln -s {home}/.zsh_history {own13}/h4; echo x >> .zcompdump-맥-5.9; echo x >> .gitconfig; cat {own13}/h* .config-x", "branch:1713", str(own13))
+        check("넓게: 숨은 파일은 옮기거나 이어 붙여도 안 열리고 CLI 상태 파일은 바뀐다", r.stdout == "새것\n" and all(f.read_text() == "숨은" for f in [*secret, *usable[1:3]]), r.stdout + r.stderr)
+        # 막을 자리에 파일을 적어도 된다 — 폴더만 받던 때에는 그 방이 멈췄다
+        conf.write_text(json.dumps({**wide, "private": [f"{home}/.gitconfig", f"{home}/.claude/skills/a.md", f"{own13}/a.txt"]}, ensure_ascii=False))
+        one = [home / ".gitconfig", home / ".claude/skills/a.md", own13 / "a.txt", home / ".zshrc"]
+        check("넓게: 막을 자리에 적은 파일만 닫힌다", sees("branch:1713", own13, one) == [".zshrc"], str(sees("branch:1713", own13, one)))
+        r, _, _ = run(f"mv {home}/.claude/skills/a.md {own13}/m; mv {home}/.claude/skills {home}/.claude/s2; cat {own13}/m {home}/.claude/s2/a.md", "branch:1713", str(own13))
+        check("넓게: 막을 자리에 적은 파일은 폴더째 옮겨도 안 열린다", r.stdout == "" and (home / ".claude/skills/a.md").exists(), r.stdout + r.stderr)
+        chk = subprocess.run([sys.executable, str(ROOT / "read_guard_check.py"), "--conf", str(conf), "--config-dir", str(ddir), "branch:1713", "--cwd", f"branch:1713={own13}"],
+                             capture_output=True, text=True, env={**os.environ, "HOME": str(home)})
+        check("점검 도구: 파일을 적은 줄과 숨은 파일", f"막힘  {home}/.gitconfig" in chk.stdout and "홈의 숨은 파일: " in chk.stdout and ".zshrc" in chk.stdout and "그 밖에 열린 숨은 파일" not in chk.stdout, chk.stdout + chk.stderr)
+        conf.write_text(json.dumps({"private": [f"{home}/.zsh_history"], "rooms": ["branch:1713"]}))
+        check("폴더만 막는 회사도 파일을 적을 수 있다", sees("branch:1713", own13, [home / ".zsh_history", home / ".netrc"]) == [".netrc"], str(sees("branch:1713", own13, [home / ".zsh_history", home / ".netrc"])))
+        conf.write_text(json.dumps(wide, ensure_ascii=False))
         data = [own13 / "a.txt", own17 / "a.txt", P / "data/BA-1/a.txt", P / "data/BA-4/a.txt", ddir / "ba-secure/BA-5/a.txt", P / "docs/00.md",
                 *(logs / slug(f) / "s.jsonl" for f in (P, own13, own17))]
         for room, cwd, want in (("branch:1713", own13, ["1713-a", "BA-1", "BA-5", "00.md", slug(own13)]), ("branch:1717", own17, ["1717-b", "00.md", slug(own17)]),

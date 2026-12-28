@@ -6,7 +6,7 @@
 
 설정 파일 하나로 켠다. 파일이 없으면 아무것도 하지 않는다(지금과 같은 실행).
     ~/.claude-daemon/read_guard.json
-    { "private": ["/…/branches/정산서", …],   막을 폴더
+    { "private": ["/…/branches/정산서", …],   막을 폴더 · 파일
       "open_rooms": ["branch:1712"],          다 봐야 하는 방(총괄) — 직원이 있어도 막지 않는다
       "rooms": ["branch:1717"],               직원이 없어도 막을 방(선택) — 초대 전에 시험할 때도 여기에 적는다
       "wide": true,                           넓게 막기(선택) — 막을 폴더를 적지 않아도 된다. 아래 설명
@@ -20,7 +20,8 @@
 막는 것: 폴더와 그 폴더에서 일한 비서의 대화 기록(~/.claude/projects/<폴더>). 자기 폴더가 막을 폴더 안이면 그 폴더는 연다.
 방이 도는 폴더와 자료가 있는 폴더가 다르면(BA엔터 — 2026-12-28 #708 지적) `allow` 표로 연다. 표를 쓰는 회사의 방은 표에 적힌 것과
 자기 폴더만 열린다. 자기 폴더가 없어 여러 방이 같이 쓰는 폴더(프로젝트 폴더)에서 도는 방은 그 폴더의 이름 목록만 보인다.
-「넓게 막기」(wide): 개인정보가 어디에 몇 벌 있는지 다 알 수 없는 회사용. 홈의 보이는 폴더 전부(Library 제외) · 휴지통 · 데몬 폴더 ·
+「넓게 막기」(wide): 개인정보가 어디에 몇 벌 있는지 다 알 수 없는 회사용. 홈의 보이는 폴더 전부(Library 제외) · 홈의 숨은 파일(셸 기록 · 비밀값 —
+도구가 읽는 HIDDEN_KEEP 만 연다. 숨은 폴더는 열려 있으니 자료가 들었으면 private 에 적는다) · 휴지통 · 데몬 폴더 ·
 외장 디스크 · 공용 폴더 · 남의 대화 기록과 임시 폴더를 닫고, `allow` 표와 자기 폴더만 연다. 나중에 새로 생긴 폴더도 저절로 닫힌다.
 폴더 이름을 바꾸거나 옮겨 규칙을 비켜 가는 것, 막이 밖에서 도는 다음 턴의 설정(CLI 훅 · 셸 시작 파일 · 데몬 코드)을 고치는 것도 막는다.
 서버(3턴째): 막힌 방에서는 config.json 이 닫히고 자기 방 것만 되는 열쇠(room_key.py)를 쓴다 — 다른 방의 대화 · 프롬프트를 못 읽고 릴레이는
@@ -101,7 +102,7 @@ def load() -> dict | None:
         wide = data.get("wide") is True
         private = data.get("private", []) if wide else data["private"]
         if not isinstance(private, list) or not all(isinstance(p, str) and p.strip() for p in private):
-            raise ValueError("private 는 폴더 목록이어야 합니다")
+            raise ValueError("private 는 폴더 · 파일 목록이어야 합니다")
         allow = data.get("allow") or {}
         if not isinstance(allow, dict):
             raise ValueError("allow 는 방 → 폴더 목록이어야 합니다")
@@ -346,6 +347,18 @@ def _linked(path: str) -> bool:
     return any(os.path.islink(p) for p in _self_and_uppers(full) if p not in ("/tmp", "/var", "/etc"))
 
 
+# 넓게 막아도 읽기만 여는 홈의 숨은 파일 — 셸과 도구가 켜질 때 읽는다. 그 밖의 숨은 파일은 닫힌다(.zsh_history · .netrc · 누가 둔 비밀값 …)
+HIDDEN_KEEP = (".CFUserTextEncoding", ".gitconfig", ".gitignore", ".gitignore_global", ".npmrc", ".nvmrc", ".tool-versions",
+               ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile", ".p10k.zsh", ".fzf.zsh")
+CLI_STATE = ".claude.json"    # CLI 의 상태 파일. 옆에 임시 파일을 만들어 바꿔치기하므로 앞글자로 읽고 쓰게 연다
+SHELL_CACHE = ".zcompdump"    # 셸의 자동 완성 목록. 뒤에 기기 이름이 붙는다. 다음 셸이 실행하는 파일이라 읽기만 연다
+
+
+def hidden_open(name: str) -> bool:
+    """넓게 막아도 일부러 열어 두는 홈의 숨은 파일인가."""
+    return name in HIDDEN_KEEP or name.startswith((CLI_STATE, SHELL_CACHE))
+
+
 def _wide(here: str, env_path: str) -> tuple[list[str], list[str]]:
     """넓게 막기: (닫는 규칙, 읽기만 다시 열 곳). 막을 자리를 하나씩 적지 않는다 — 빠뜨린 자리와 나중에 생긴 자리가 열리기 때문이다."""
     home, base = _real(str(Path.home())), _real(str(_company_dir()))
@@ -353,7 +366,11 @@ def _wide(here: str, env_path: str) -> tuple[list[str], list[str]]:
     shut = [f"  (regex #{_q('^' + _rx(home) + '/[^.]')})",
             *[f"  (subpath {_q(p)})" for p in (f"{home}/.Trash", base, "/Volumes", "/Users/Shared")]]
     code = _real(str(Path(__file__).resolve().parents[2]))
-    keep = [f"{home}/Library", *[f"{base}/{n}" for n in ("scripts", "skills", "bin", *(() if _member_space() else ("tools", "workflows")))]]
+    # 숨은 폴더는 도구가 두루 쓰므로 그대로 두고 숨은 파일만 닫는다. 이름을 적지 않는다 — 어떤 파일이 있는지 회사마다 다르다
+    shut += [f"  (require-all (vnode-type REGULAR-FILE) (regex #{_q('^' + _rx(home) + '/[.][^/]+$')}))",
+             *[f"  (subpath {_q(f'{home}/{n}')})" for n in (".zsh_sessions", ".bash_sessions")]]
+    keep = [f"{home}/Library", *(() if _member_space() else (f"{home}/{n}" for n in HIDDEN_KEEP)),
+            *[f"{base}/{n}" for n in ("scripts", "skills", "bin", *(() if _member_space() else ("tools", "workflows")))]]
     if _member_space():
         # 개인 공간에는 홈의 숨은 폴더도 닫는다 — 회사의 비밀값 · 서버 열쇠(.ssh · .config · .aws …)가 있다. 도구가 도는 데 필요한 것만 연다
         shut.append(f"  (regex #{_q('^' + _rx(home) + '/[.]')})")
@@ -421,6 +438,8 @@ def profile(private: list[str], cwd: str, config_dir: str | None = None, allow: 
     for p, verb in sorted(layers, key=lambda x: (x[0].count("/"), x[1].startswith("(allow file-read* file"), x[0])):
         out.append(f"{verb} (subpath {_q(p)}))")
     shut_at = [*closed, *([_real(str(Path.home())), _real(str(_dir())), "/Volumes", "/Users/Shared"] if wide else [])]
+    if wide and not _member_space():   # 개인 공간의 CLI 는 자기 자리의 것을 쓴다 — 회사 것(폴더 이름 · 도구 설정)은 닫아 둔다
+        out += [f"(allow {verb} (prefix {_q(_real(str(Path.home())) + '/' + n)}))" for verb, n in (("file-read* file-write*", CLI_STATE), ("file-read*", SHELL_CACHE))]
     needs = sorted({_real(p) for p in needs})   # 이번 실행이 읽어야 하는 파일(프롬프트 파일 · 이 방에 올라온 첨부)
     if needs:
         out += ["(allow file-read*", *[f"  (literal {_q(p)})" for p in needs], ")"]
@@ -589,7 +608,10 @@ def _shut_samples(conf: dict, cwd: str, allow: list[str], listed: bool, env_path
         opened = [*opened, *_wide(here, env_path)[1]]
         home = _real(str(Path.home()))
         try:
-            found += [f"{home}/{n}" for n in sorted(os.listdir(home)) if n[0] != "." and n != "Library" and os.path.isdir(f"{home}/{n}")]
+            names = sorted(os.listdir(home))
+            found += [f"{home}/{n}" for n in names if n[0] != "." and n != "Library" and os.path.isdir(f"{home}/{n}")]
+            found += [f"{home}/{n}" for n in names if n[0] == "." and (_member_space() or not hidden_open(n))
+                      and os.path.isfile(f"{home}/{n}") and not os.path.islink(f"{home}/{n}")]
         except OSError:
             pass
         found += [_real(str(_company_dir())), *_transcript_roots(None)]
@@ -613,7 +635,7 @@ def _verify(path: Path, text: str, folders: list[str], ports: list[int] = ()) ->
     for f in folders:
         r = subprocess.run([SANDBOX_EXEC, "-f", str(path), "/bin/ls", f], capture_output=True, timeout=30)
         if r.returncode == 0:
-            raise ReadGuardError(f"막은 폴더가 아직 열립니다 ({os.path.basename(f)})")
+            raise ReadGuardError(f"막은 자리가 아직 열립니다 ({os.path.basename(f)})")
     for port in ports:
         if subprocess.run([SANDBOX_EXEC, "-f", str(path), "/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", str(port)], capture_output=True, timeout=30).returncode == 0:
             raise ReadGuardError(f"막은 포트가 아직 열립니다 ({port})")
@@ -663,9 +685,9 @@ def prepare(project: str, cwd: str, config_dir: str | None = None, cmd: list = (
     if whole:
         raise ReadGuardError(f"모든 방에 여는 목록이 막을 폴더를 통째로 엽니다 ({os.path.basename(whole[0])})")
     # 규칙은 경로로 적힌다 — 폴더가 옮겨졌으면 새 자리는 열려 있다는 뜻이므로 돌리지 않고 알린다
-    gone = [os.path.basename(p.rstrip("/")) for p in private if not os.path.isdir(os.path.expanduser(p))]
+    gone = [os.path.basename(p.rstrip("/")) for p in private if not os.path.exists(os.path.expanduser(p))]
     if gone:
-        raise ReadGuardError(f"막기로 한 폴더가 그 자리에 없습니다 ({', '.join(gone)[:120]})")
+        raise ReadGuardError(f"막기로 한 폴더나 파일이 그 자리에 없습니다 ({', '.join(gone)[:120]})")
     env_path = os.environ.get("PATH", "") if env_path is None else env_path
     needs = [str(_key_file(project)), *[str(v) for flag, v in zip(cmd, cmd[1:]) if flag in NEEDS and str(v).startswith("/")]]
     ports = _shut_ports(project, conf, cdp)

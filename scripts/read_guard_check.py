@@ -88,6 +88,9 @@ for room in a.rooms:
         print("  자기 폴더가 없음 — 도는 폴더는 이름 목록만 보이고 파일을 만들 수 없다. scripts/room_folder.py 로 폴더를 준다")
     for p in loaded["private"]:
         full = os.path.expanduser(p)
+        if not os.path.isdir(full):   # 파일을 적은 줄
+            print(f"  {'열림' if opens(rules, full) else '막힘'}  {p}")
+            continue
         inside = sorted(os.listdir(full))
         got = [n for n in inside if opens(rules, os.path.join(full, n))]
         state = "열림" if len(got) == len(inside) and opens(rules, full) else "일부" if got else "막힘"
@@ -104,6 +107,11 @@ for room in a.rooms:
             bad = max(bad, 1)
         hidden = [n for n in sorted(os.listdir(home)) if n[0] == "." and os.path.isdir(os.path.join(home, n)) and opens(rules, os.path.join(home, n))]
         print(f"  홈의 숨은 폴더 중 열린 것(자료가 들었으면 private 에 적는다): {', '.join(hidden)}")
+        files = [n for n in sorted(os.listdir(home)) if n[0] == "." and os.path.isfile(os.path.join(home, n))]
+        got = [n for n in files if opens(rules, os.path.join(home, n))]
+        print(f"  홈의 숨은 파일: {len(files) - len(got)}개 막힘 · 도구용으로 열린 것 {', '.join(n for n in got if rg.hidden_open(n)) or '없음'}")
+        if odd := [n for n in got if not rg.hidden_open(n)]:   # allow 에 적었거나, 닫힌 곳 밖을 가리키는 바로가기
+            print(f"  ⚠️ 그 밖에 열린 숨은 파일: {', '.join(odd)}")
     rows = [loaded["allow"].get(r, []) for r in ["*", room, *rg._upper_rooms(room)]]
     for p in dict.fromkeys(p for row in rows for p in row):
         full = os.path.expanduser(p)
