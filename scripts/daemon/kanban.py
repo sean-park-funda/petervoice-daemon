@@ -19,6 +19,7 @@ from daemon.limits import build_claude_env, seat_config_dir, resolve_account_nam
 from daemon.api import api_request
 import model_families
 from daemon.models import resolve_claude
+from daemon import read_guard
 from daemon.supabase import (
     resolve_user_id, get_project_dir, fetch_prompt_from_supabase,
     _fetch_project_settings,
@@ -299,7 +300,7 @@ def run_kanban_claude(
         cmd.extend(["--model", model])
 
     # Build prompt file
-    combined = build_kanban_prompt(card)
+    combined = read_guard.with_note(build_kanban_prompt(card), f"kanban:{card_id}")
     prompt_file = PROMPTS_DIR / f"_kanban_{card_id}.md"
     prompt_file.write_text(combined, encoding="utf-8")
     cmd.extend(["--append-system-prompt-file", str(prompt_file)])
@@ -323,7 +324,7 @@ def run_kanban_claude(
     try:
         g.claude_semaphore.acquire()
         proc = subprocess.Popen(
-            cmd,
+            read_guard.wrap(cmd, f"kanban:{card_id}", project_dir, claude_env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=project_dir,
@@ -456,8 +457,9 @@ def process_kanban_message(msg: dict):
 
     # Save reply
     if response:
-        from daemon.claude_runner import rewrite_for_voice
-        response = rewrite_for_voice(response)
+        if not read_guard.guarded(f"kanban:{card_id}"):   # 다시 쓰는 클로드는 막이 밖에서 돈다
+            from daemon.claude_runner import rewrite_for_voice
+            response = rewrite_for_voice(response)
         save_kanban_reply(card_id, response, "bot")
 
     logger.info(f"[{bot_name}] Kanban replied card=#{card_id}: {len(response)} chars")

@@ -5,6 +5,7 @@ import sys
 import json
 import time
 import logging
+import subprocess
 import threading
 from logging.handlers import TimedRotatingFileHandler
 
@@ -126,7 +127,8 @@ def cleanup_stale_state():
         try:
             old_pid = int(PID_PATH.read_text().strip())
             os.kill(old_pid, 0)
-            if not _is_daemon_process(old_pid):
+            # 재부팅 뒤 옛 번호를 이 프로세스가 물려받을 수 있다 — 자기를 옛 데몬으로 보고 기다리지 않는다
+            if old_pid == os.getpid() or not _is_daemon_process(old_pid):
                 logger.warning(f"PID {old_pid} is alive but not a daemon process — clearing stale PID file")
                 PID_PATH.unlink(missing_ok=True)
             else:

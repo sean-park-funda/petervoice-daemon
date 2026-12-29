@@ -23,9 +23,13 @@ process.on("unhandledRejection", (e) => {
   console.error(`[fatal-survived] ${new Date().toISOString()} unhandledRejection:`, e && e.stack || e);
 });
 
+// 직원 개인 공간의 문서만 내주는 하위 프로세스인가(값 = 그 사람의 번호). 막이(sandbox-exec) 안에서 돈다 — serveSpace 참고.
+// 이때는 문서 말고는 아무것도 켜지 않는다: 회의 · 터미널 · 비밀값 · 세션 · 설치.
+const SPACE_ONLY = process.env.PV_SPACE_ONLY || "";
+
 // ─── Meeting mode (modular) ──────────────────────────
 let meetingStore = null, processMeeting = null, processLiveMeeting = null, meetingLabel = null, meetingSweep = null, meetingAutoMinutes = null;
-try {
+if (!SPACE_ONLY) try {
   const MDIR = path.join(path.dirname(__filename), "meeting");
   meetingStore = require(path.join(MDIR, "meeting-store"));
   ({ processMeeting, processLiveMeeting, labelMeeting: meetingLabel, sweepStuckMeetings: meetingSweep,
@@ -40,12 +44,12 @@ let WebSocketServer = null;
 let WSClient = null; // CDP 브라우저 인계용 WebSocket 클라이언트
 // node-pty(네이티브, 터미널용)와 ws(순수 JS)는 따로 로드한다 —
 // 한 블록에 묶으면 node-pty 빌드 실패가 ws(브라우저 인계)까지 죽인다 (뉴넥스에서 실측)
-try {
+if (!SPACE_ONLY) try {
   ptyModule = require(path.join(path.dirname(__filename), "node_modules/@homebridge/node-pty-prebuilt-multiarch"));
 } catch (e) {
   console.warn("[terminal] node-pty not available:", e.message);
 }
-try {
+if (!SPACE_ONLY) try {
   const wsMod = require(path.join(path.dirname(__filename), "node_modules/ws"));
   WebSocketServer = wsMod.WebSocketServer;
   WSClient = wsMod.WebSocket;
@@ -90,7 +94,7 @@ function loadSecretsEnv() {
     }
   } catch { /* file may not exist yet */ }
 }
-loadSecretsEnv();
+if (!SPACE_ONLY) loadSecretsEnv();
 
 // ─── Ensure ffmpeg (meeting mode: container remux so Soniox gets a duration) ───
 // Non-blocking: installs in the background via brew if ffmpeg is missing.
@@ -113,7 +117,7 @@ function ensureFfmpeg() {
   child.on("exit", (code) => console.log(`[ffmpeg] brew install exited ${code}`));
   child.unref();
 }
-try { ensureFfmpeg(); } catch (e) { console.warn("[ffmpeg] ensure failed:", e.message); }
+if (!SPACE_ONLY) try { ensureFfmpeg(); } catch (e) { console.warn("[ffmpeg] ensure failed:", e.message); }
 
 function loadConfig() {
   try {
@@ -290,9 +294,51 @@ function apiSystem() {
 
 // ─── Git API Handlers ────────────────────────────────
 
+// ── 직원 개인 공간 = 회사 데몬 폴더의 members/ (데몬 daemon/member_spaces.py · read_guard.py) ──
+// 이 포탈은 같은 맥에서 온 요청을 주인으로 믿고, 회사 비서는 누구나 그 요청을 보낼 수 있다. 비서에게 닫아 둔 폴더를
+// 여기서 내주면 닫은 것이 아니므로, 회사 쪽에서는 누가 물어도 그 폴더를 읽지도 쓰지도 옮기지도 않는다. 폴더가 없는 맥은 아무것도 달라지지 않는다.
+// 여는 길은 하나 — 직원 본인이 웹에서 받은 개인 공간 토큰(verifySpaceJwt)이고, 그것으로는 자기 projects/ 안만 열린다(shutBySpaces).
+const MEMBERS_DIR = path.join(CONFIG_DIR, "members");
+/**
+ * p 가 개인 공간 안인가. around = true 면 개인 공간을 품은 윗폴더도(통째로 복사 · 이동 · 삭제하는 길).
+ * 이름이 아니라 폴더의 번호(dev · ino)로 본다 — 맥에서는 같은 폴더를 대소문자 · 자모 분리 · /System/Volumes/Data/… 로도 부를 수 있다.
+ */
+function inMemberSpaces(p, around = false) {
+  const idOf = (f) => { try { const s = fs.statSync(f, { bigint: true }); return `${s.dev}:${s.ino}`; } catch { return null; } };
+  if (!idOf(MEMBERS_DIR)) return fs.existsSync(MEMBERS_DIR);   // 있는데 못 읽으면 닫힌 쪽으로
+  const uppers = (f) => { const out = [f]; while (path.dirname(f) !== f) out.push(f = path.dirname(f)); return out; };
+  const real = realOf(p);
+  if (!real) return true;   // 끊긴 바로가기 — 쓰면 어디로 갈지 모른다
+  const shut = [MEMBERS_DIR, ...chatLogDirs()];
+  const ids = new Set(shut.map(idOf).filter(Boolean));
+  if (uppers(real).some((f) => ids.has(idOf(f)))) return true;
+  const own = around ? idOf(real) : null;
+  return own !== null && shut.some((d) => uppers(realOf(d) || d).some((f) => idOf(f) === own));
+}
+
+/** 클로드가 대화 기록 · 고친 파일의 사본 · 임시 파일을 두는 곳. 직원의 대화도 회사 것과 섞여 여기 쌓이고, 세션 번호로 된 이름만으로는
+ *  누구 것인지 가를 수 없어 개인 공간이 있는 맥에서는 통째로 닫는다. 스킬 목록 화면은 이 길을 지나지 않는다. */
+let chatLogCache = { at: 0, dirs: [] };
+function chatLogDirs() {
+  if (Date.now() - chatLogCache.at > 5000) {
+    const home = os.homedir();
+    let names = [];
+    try { names = fs.readdirSync(home).filter((n) => /^\.claude(?!-daemon)/.test(n)); } catch { /* 홈을 못 읽으면 기본 자리만 */ }
+    chatLogCache = { at: Date.now(), dirs: [...new Set([".claude", ...names])].map((n) => path.join(home, n)).concat(`/private/tmp/claude-${os.userInfo().uid}`) };
+  }
+  return chatLogCache.dirs;
+}
+
+/** 개인 공간 규칙 하나로 묶기 — scope 가 개인 공간 토큰이면 그 사람의 projects/ 안만, 아니면 개인 공간 어디도 안 된다. true = 닫힘 */
+function shutBySpaces(p, scope, around = false) {
+  if (scope && scope.spaceRoot) return !realInside(scope.spaceRoot, p);
+  return inMemberSpaces(p, around);
+}
+
 function validateGitDir(dir) {
   // 보안: 허용된 프로젝트 디렉토리 하위만 접근 가능
   const resolved = path.resolve(dir);
+  if (inMemberSpaces(resolved)) return null;
   for (const projDir of PROJECTS_DIRS) {
     if (resolved.startsWith(path.resolve(projDir))) return resolved;
   }
@@ -501,7 +547,7 @@ function apiBrowse(relDir) {
     }
   }
 
-  if (!baseDir || !targetDir) {
+  if (!baseDir || !targetDir || inMemberSpaces(targetDir)) {
     return { error: relDir ? "디렉토리 없음" : "접근 불가 경로" };
   }
 
@@ -899,6 +945,7 @@ function publishUsername() {
 function execPublish(body) {
   const { project_id, project_dir } = body;
   if (!project_id || !project_dir) return { error: "project_id, project_dir 필수" };
+  if (inMemberSpaces(String(project_dir), true)) return { error: "접근 불가 경로" };
   return runPublishPy(String(project_id),
     ["publish", String(project_id), String(project_dir), "--username", publishUsername()], 600000);
 }
@@ -976,22 +1023,24 @@ function realInside(root, target) {
 // "/x/docs-other") and, in tenant/cloud scope, really inside the scope root.
 function docsPathOk(base, full, tenant) {
   if (full !== base && !full.startsWith(withSep(base))) return false;
+  if (shutBySpaces(full, tenant, true)) return false;
   return realInside(docsScopeRoot(base, tenant), full) && realInside(memberRootOf(tenant), full);
 }
 
 // fs.cpSync(recursive) merges into an existing destination and follows symlinks nested in it,
 // so every path the copy will write is checked, not only the top one.
-function copyDestOk(root, src, dst) {
-  if (!root) return true; // owner scope
-  if (!realInside(root, dst)) return false;
+function copyDestOk(root, src, dst, scope) {
+  if (!root && !fs.existsSync(MEMBERS_DIR)) return true; // owner scope
+  if (shutBySpaces(dst, scope) || (root && !realInside(root, dst))) return false;
   let st;
   try { st = fs.lstatSync(src); } catch { return true; }
   if (!st.isDirectory()) return true;
-  return fs.readdirSync(src).every((n) => copyDestOk(root, path.join(src, n), path.join(dst, n)));
+  return fs.readdirSync(src).every((n) => copyDestOk(root, path.join(src, n), path.join(dst, n), scope));
 }
 
 function validateDocsDir(dir, tenant) {
   const resolved = path.resolve(dir);
+  if (shutBySpaces(resolved, tenant)) return null;
   if (CLOUD_MODE) {
     // 클라우드: 유저 워크스페이스 루트 하위만 허용.
     // 유저별 바인딩(본인 uid 폴더 강제)은 웹 프록시가 세션 기준으로 수행 — 여긴 2차 방어.
@@ -1072,6 +1121,7 @@ function apiDocsList(docsDir, tenant) {
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
         // tenant/cloud/member: a link that leaves the scope root is not listed (never stat it, never descend)
         if ((scopeRoot || memberRoot) && entry.isSymbolicLink() && !(realInside(scopeRoot, fullPath) && realInside(memberRoot, fullPath))) continue;
+        if (!entry.isFile() && shutBySpaces(fullPath, tenant)) continue;
 
         if (entry.isDirectory()) {
           const folder = {
@@ -1190,6 +1240,24 @@ const MEMBER_ACTIVE_EXTS = new Set([
   ".xhtml", ".xht", ".shtml", ".svgz", ".xml", ".xsl", ".xslt", ".mht", ".mhtml",
 ]);
 
+// ── 직원이 일하는 맥에서는 HTML 문서를 주인의 로그인과 떼어 놓고 연다 (2026-12-28 기업용 3턴째) ──
+// 직원이 비서에게 시켜 만든 HTML 을 주인이 「웹에서 보기」 로 열면 안의 스크립트가 이 주소에서 주인으로 돈다.
+// 데몬이 직원의 글을 처음 받은 맥에만 staff_seen 을 남긴다(daemon/member_gate.py). 없는 맥은 전과 똑같이 연다.
+// sandbox 에 allow-same-origin 이 없어 쿠키 · 다른 문서에 닿지 못한다. 그 대신 브라우저 저장소가 막히므로(쓰면 화면이 멈춘다)
+// 열려 있는 동안만 기억하는 대역을 넣는다. 유튜브 · 지도처럼 안에 끼운 바깥 화면은 안 나올 수 있다.
+const STAFF_SEEN = path.join(CONFIG_DIR, "staff_seen");
+const HTML_SANDBOX = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads allow-pointer-lock";
+const STORAGE_STAND_IN = `<script>(function(){function S(){var m=new Map(),t={getItem:function(k){k=String(k);return m.has(k)?m.get(k):null},setItem:function(k,v){m.set(String(k),String(v))},removeItem:function(k){m.delete(String(k))},clear:function(){m.clear()},key:function(i){return Array.from(m.keys())[i]||null}};return new Proxy(t,{get:function(o,k){return k==="length"?m.size:k in o?o[k]:typeof k==="string"&&m.has(k)?m.get(k):undefined},set:function(o,k,v){m.set(String(k),String(v));return true},deleteProperty:function(o,k){m.delete(String(k));return true},has:function(o,k){return k in o||m.has(String(k))},ownKeys:function(){return Array.from(m.keys())},getOwnPropertyDescriptor:function(o,k){return m.has(String(k))?{value:m.get(String(k)),writable:true,enumerable:true,configurable:true}:undefined}})}["localStorage","sessionStorage"].forEach(function(n){try{window[n].length}catch(e){try{Object.defineProperty(window,n,{value:S(),configurable:true})}catch(e2){}}})})()</script>`;
+/** 문서가 적어 둔 글자 방식. 대역을 앞에 넣으면 <meta charset> 이 브라우저가 찾는 앞 1,024바이트 밖으로 밀리므로 머리말로 옮긴다 */
+const htmlCharset = (buf) => (/<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)/i.exec(buf.subarray(0, 4096).toString("latin1")) || [])[1];
+/** 대역을 <head>(없으면 <html> · doctype) 바로 뒤에 넣는다. 맨 앞에 넣으면 옛 방식(quirks)으로 그려진다 */
+function withStorageStandIn(buf) {
+  const head = buf.subarray(0, 65536).toString("latin1").replace(/<!--[\s\S]*?-->/g, (c) => " ".repeat(c.length));
+  const m = /<head(\s[^>]*)?>/i.exec(head) || /<html(\s[^>]*)?>/i.exec(head) || /<!doctype[^>]*>/i.exec(head);
+  const at = m ? m.index + m[0].length : 0;
+  return Buffer.concat([buf.subarray(0, at), Buffer.from(STORAGE_STAND_IN), buf.subarray(at)]);
+}
+
 // opts.range: 요청의 Range 헤더 (부분 전송 → PDF 첫 페이지·비디오 시크가 즉시 뜬다)
 // opts.download: true 면 Content-Disposition: attachment (브라우저가 곧장 디스크로 저장)
 // opts.tenant: 테넌트 요청이면 tenantFromReq(req) — 스코프 루트(실경로) 검사에 쓴다
@@ -1213,11 +1281,27 @@ function serveDocsFile(res, docsDir, filePath, opts = {}) {
       "Cache-Control": "private, max-age=300",
       "Accept-Ranges": "bytes",
     };
+    // SVG 는 주소로 바로 열면 안의 스크립트가 이 주소(주인의 로그인 쿠키가 있는 곳)에서 돈다. 그림으로 쓰는 데는 영향이 없다 (2026-12-28)
+    if (/svg|xml/.test(mime)) headers["Content-Security-Policy"] = "script-src 'none'; sandbox";
     if (opts.download) {
       // 한글 파일명: ASCII 폴백 + RFC 5987 filename* 병기
       const name = path.basename(fullPath);
       const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
       headers["Content-Disposition"] = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+    }
+
+    // 개인 공간의 HTML 은 늘 떼어 놓는다 — 직원이 그 주소를 회사 주인에게 보내면 주인의 로그인이 있는 자리에서 열린다
+    if (/html/.test(mime) && !opts.download && ((opts.tenant && opts.tenant.spaceRoot) || fs.existsSync(STAFF_SEEN))) {
+      headers["Content-Security-Policy"] = HTML_SANDBOX;
+      headers["Cache-Control"] = "private, no-store"; // 표시가 생기기 전에 받아 둔 사본을 다시 쓰지 않게
+      if (stat.size <= 20 * 1024 * 1024) {
+        const raw = fs.readFileSync(fullPath), charset = htmlCharset(raw), page = withStorageStandIn(raw);
+        if (charset) headers["Content-Type"] = `${mime}; charset=${charset}`;
+        delete headers["Accept-Ranges"];
+        res.writeHead(200, { ...headers, "Content-Length": page.length });
+        res.end(page);
+        return;
+      }
     }
 
     const pipeRange = (start, end) => {
@@ -1455,7 +1539,7 @@ function saveSessions() {
     fs.writeFileSync(SESSION_FILE, JSON.stringify(obj), { mode: 0o600 });
   } catch {}
 }
-loadSessions();
+if (!SPACE_ONLY) loadSessions();
 
 function generateSessionToken() {
   return crypto.randomBytes(32).toString("hex");
@@ -1976,7 +2060,8 @@ function verifyMemberJwt(token, apiKey) {
   // links: 없으면 폴더 안의 바로가기가 폴더 밖을 가리킬 때 따라가지 않는다(실경로 검사). "follow" 만 예외 —
   // 지금의 팀원처럼 주인이 건 바로가기를 그대로 여는 토큰. 모르는 값은 받지 않는다.
   if (p.links !== undefined && p.links !== "follow") return null;
-  return p;
+  // 아는 것만 옮긴다 — 이 열쇠는 회사(주인)의 열쇠에서 나오므로, 토큰에 끼워 넣은 다른 이름이 아래에서 뜻을 갖게 되면 안 된다
+  return { sub: p.sub, dir: p.dir, can: p.can, ...(p.links ? { links: p.links } : {}) };
 }
 // Bearer 로만 받는다. 쿼리 토큰은 주소에 남으므로 파일 서빙(<img> · <video> 는 헤더를 못 붙인다)에만.
 function memberFromReq(req, apiKey) {
@@ -1992,11 +2077,146 @@ function memberFromReq(req, apiKey) {
   }
   return null;
 }
+// ── 개인 공간 토큰: 직원 본인이 회사 맥에 있는 자기 폴더를 연다 (2026-12-28 기업용 4턴째) ──
+// 웹 lib/jwt.ts createSpaceToken 과 짝. 서명 열쇠는 그 사람의 폴더에만 있는 값(members/<번호>/files.key — 회사 비서에게 닫힌 폴더)에서
+// 파생하므로 회사 열쇠로는 만들지 못한다. 할 수 있는 일은 member 토큰과 같은 표(MEMBER_ROUTES)이고, all 토큰은 전부 묶어 받기 하나뿐이다.
+const SPACE_KEY_LABEL = "pv-space-v1";
+const SPACE_ARCHIVE = "/api/docs/archive";
+function verifySpaceJwt(token) {
+  if (typeof token !== "string" || !token) return null;
+  let sub;
+  try { sub = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).sub; } catch { return null; }
+  if (typeof sub !== "string" || !/^[1-9]\d{0,9}$/.test(sub)) return null;   // 폴더 이름으로 쓴다
+  let key;
+  try { key = fs.readFileSync(path.join(MEMBERS_DIR, sub, "files.key"), "utf-8").trim(); } catch { return null; }
+  if (!key) return null;
+  const p = verifyJwt(token, crypto.createHmac("sha256", key).update(SPACE_KEY_LABEL).digest("hex"));
+  if (!p || p.scope !== "space") return null;
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof p.exp !== "number" || !(p.exp > now) || p.exp - now > MEMBER_MAX_TTL) return null;
+  const root = path.join(MEMBERS_DIR, sub, "projects");
+  // 그 사람의 비서가 projects 를 다른 폴더로 가는 바로가기로 바꿔 놓았으면 그 다른 폴더가 「자기 폴더」가 된다 — 제자리의 폴더일 때만
+  if (realOf(root) !== path.join(realOf(MEMBERS_DIR) || "", sub, "projects")) return null;
+  if (p.all === true) return { sub, all: true, spaceRoot: root };
+  if (p.all !== undefined || typeof p.dir !== "string" || !path.isAbsolute(p.dir) || !["r", "w"].includes(p.can)) return null;
+  return { sub, dir: p.dir, can: p.can, spaceRoot: root };
+}
+/** 주소에 실은 토큰은 파일 하나 열기 · 묶어 받기에만 (memberFromReq 와 같은 까닭) */
+function spaceFromReq(req) {
+  if (CLOUD_MODE) return null;
+  const auth = req.headers["authorization"];
+  if (auth && auth.startsWith("Bearer ")) return verifySpaceJwt(auth.slice(7));
+  const u = new URL(req.url, "http://localhost");
+  return req.method === "GET" && (u.pathname === "/api/docs/file" || u.pathname === SPACE_ARCHIVE) ? verifySpaceJwt(u.searchParams.get("token")) : null;
+}
+// ── 개인 공간 요청은 사람마다 따로 띄운 막힌 프로세스가 처리한다 ──
+// 경로를 검사하고 여는 사이에 그 사람의 비서가 폴더를 회사 폴더로 가는 바로가기로 바꿔치기할 수 있다. 검사를 아무리 해도 그 틈은 남으므로
+// 파일을 여는 프로세스가 처음부터 자기 폴더 밖을 열 수 없게 한다(맥의 sandbox-exec — 읽기 막이 daemon/read_guard.py 와 같은 장치).
+const SPACE_TAR = realOf("/usr/bin/tar") || "/usr/bin/tar"; // 맥에서는 bsdtar 로 가는 바로가기다 — 막이는 실제 파일을 본다
+const SPACE_IDLE_MS = 5 * 60 * 1000;
+const spaceProcs = new Map(); // 번호 → { proc, port: Promise<number>, busy, last }
+function spaceProfile(id) {
+  const q = (p) => JSON.stringify(p); // 큰따옴표 · 역슬래시만 벗어나면 된다
+  const real = (p) => realOf(p) || p;
+  const mine = path.join(real(MEMBERS_DIR), id); // 여기부터 아래는 바로가기를 풀지 않는다 — 풀면 바꿔치기한 곳이 열린다
+  const node = real(process.execPath), self = real(__filename);
+  const work = [path.join(mine, "projects"), path.join(mine, "tmp")];
+  const reads = [path.join(mine, "files.key"), node, self];
+  const libs = [path.join(path.dirname(path.dirname(node)), "lib")];
+  const ups = new Set();
+  for (const p of [...work, ...reads, ...libs]) for (let d = path.dirname(p); d !== path.dirname(d); d = path.dirname(d)) ups.add(d);
+  return ["(version 1)", "(allow default)",
+    "(deny network-outbound)", "(deny process-exec*)", `(allow process-exec* (literal ${q(node)}) (literal ${q(SPACE_TAR)}))`,
+    `(deny file-read* ${["/Users", "/Volumes", "/private/tmp", "/private/var/folders", real(os.homedir()), real(CONFIG_DIR)].map((p) => `(subpath ${q(p)})`).join(" ")})`,
+    "(deny file-write*)", '(allow file-write* (literal "/dev/null"))',
+    `(allow file-read-metadata ${[...ups].map((p) => `(literal ${q(p)})`).join(" ")})`,
+    `(allow file-read* ${reads.map((p) => `(literal ${q(p)})`).join(" ")} ${libs.map((p) => `(subpath ${q(p)})`).join(" ")})`,
+    `(allow file-read* file-write* ${work.map((p) => `(subpath ${q(p)})`).join(" ")})`].join("\n");
+}
+function spaceProcess(id) {
+  const old = spaceProcs.get(id);
+  if (old) return old;
+  const tmp = path.join(realOf(MEMBERS_DIR) || MEMBERS_DIR, id, "tmp");
+  try { fs.mkdirSync(tmp, { mode: 0o700 }); } catch { /* 이미 있다 */ }
+  const proc = spawn("/usr/bin/sandbox-exec", ["-p", spaceProfile(id), realOf(process.execPath) || process.execPath, realOf(__filename) || __filename, "--port", "0", "--config-dir", CONFIG_DIR],
+    { cwd: "/", stdio: ["pipe", "pipe", "ignore"], env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", HOME: os.homedir(), TMPDIR: tmp, PV_PORTAL_HOST: "127.0.0.1", PV_SPACE_ONLY: id } });
+  const entry = { proc, busy: 0, last: Date.now() };
+  entry.port = new Promise((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => { proc.kill(); reject(new Error("no answer in 10s")); }, 10_000);
+    proc.stdout.on("data", (c) => {
+      out = (out + c).slice(-4000);
+      const m = out.match(/PV_SPACE_PORT (\d+)\n/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    proc.on("error", (e) => { clearTimeout(timer); reject(e); });
+    proc.on("exit", (code) => { clearTimeout(timer); if (spaceProcs.get(id) === entry) spaceProcs.delete(id); reject(new Error(`exited (${code})`)); });
+  });
+  entry.port.catch((e) => { if (spaceProcs.get(id) === entry) spaceProcs.delete(id); console.error(`[space] ${id}: ${e.message}`); });
+  proc.stdin.on("error", () => {});
+  spaceProcs.set(id, entry);
+  return entry;
+}
+async function serveSpace(req, res, id) {
+  const fail = (status, error) => { if (res.headersSent) return res.destroy(); res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error })); };
+  if (process.platform !== "darwin") return fail(501, "개인 공간의 파일은 맥에서만 열 수 있습니다");
+  const entry = spaceProcess(id);
+  entry.busy++;
+  let left = false;
+  const leave = () => { if (!left) { left = true; entry.busy--; entry.last = Date.now(); } };
+  res.on("close", leave);
+  let port;
+  try { port = await entry.port; } catch { return fail(503, "파일을 열 준비를 하지 못했습니다. 잠시 뒤 다시 해 주세요."); }
+  const headers = { ...req.headers };
+  delete headers.cookie; delete headers["x-api-key"]; // 회사 주인의 자격은 넘기지 않는다
+  const up = http.request({ host: "127.0.0.1", port, method: req.method, path: req.url, headers }, (r) => {
+    if (res.destroyed) return r.destroy();
+    res.writeHead(r.statusCode, r.headers);
+    r.pipe(res);
+    r.on("error", () => res.destroy());
+    r.on("aborted", () => res.destroy());
+  });
+  up.on("error", (e) => { console.error(`[space] ${id}: ${e.message}`); fail(502, "파일을 여는 중에 끊겼습니다. 다시 해 주세요."); });
+  res.on("close", () => up.destroy());
+  req.pipe(up);
+}
+if (!SPACE_ONLY) setInterval(() => {
+  for (const [id, e] of spaceProcs) if (!e.busy && Date.now() - e.last > SPACE_IDLE_MS) { spaceProcs.delete(id); e.proc.kill(); }
+}, 60_000).unref();
+
+/** 개인 공간의 파일 전부를 zip 으로 흘려보낸다. 바로가기는 따라가지 않고 바로가기 그대로 넣는다. */
+function serveSpaceArchive(req, res, root) {
+  const plain = (status, text) => { res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" }); res.end(text); };
+  let some = false;
+  try { some = fs.readdirSync(root).length > 0; } catch { /* 아직 아무것도 만들지 않았다 */ }
+  if (!some) return plain(404, "내려받을 파일이 없습니다.");
+  // 맥의 tar 는 zip 도 만든다. 한글 이름이 윈도우에서 깨지지 않으려면 UTF-8 로케일이 있어야 한다(이름에 UTF-8 표시가 붙는다)
+  let proc;
+  try {
+    proc = spawn(SPACE_TAR, ["--format", "zip", "--no-mac-metadata", "--exclude", "node_modules", "-cf", "-", "."],
+      { cwd: root, env: { PATH: "/usr/bin:/bin", LC_ALL: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "ignore"] });
+  } catch { return plain(500, "파일을 묶지 못했습니다."); }
+  proc.on("error", (e) => { console.error("[space] archive failed:", e.message); if (!res.headersSent) plain(500, "파일을 묶지 못했습니다."); else res.destroy(); });
+  proc.once("spawn", () => {
+    const day = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+    res.writeHead(200, { "Content-Type": "application/zip", "Cache-Control": "no-store",
+      "Content-Disposition": `attachment; filename="files-${day}.zip"; filename*=UTF-8''${encodeURIComponent(`내 파일 ${day}.zip`)}` });
+    proc.stdout.pipe(res);
+  });
+  res.on("close", () => { if (proc.exitCode === null) proc.kill(); });   // 받다가 끊으면 묶기도 멈춘다
+}
+
 function memberDirIs(member, d) {
   return typeof d === "string" && d !== "" && path.resolve(d) === path.resolve(member.dir);
 }
 
 function verifyAuth(req) {
+  if (SPACE_ONLY) {   // 하위 프로세스: 그 사람의 토큰 말고는 아무것도 받지 않는다(같은 맥의 다른 프로그램이 이 포트에 곧바로 와도)
+    const own = spaceFromReq(req);
+    if (!own || own.sub !== SPACE_ONLY) return false;
+    req.pvSpace = own;
+    return true;
+  }
   if (CLOUD_MODE) {
     // 클라우드: host_key 헤더만 인정 (웹 프록시 전용).
     // 로컬호스트 바이패스 금지 — 호스트 위 pv유저 프로세스의 타 유저 접근 차단.
@@ -2035,6 +2255,10 @@ function verifyAuth(req) {
     if (tMember) { req.pvMember = tMember; return true; }
     return false;
   }
+
+  // 개인 공간 토큰 — 맨 앞에서 본다: 회사 주인의 로그인이 있는 브라우저로 왔어도 그 토큰의 범위로 좁힌다(주인의 자격으로는 어차피 닫혀 있다)
+  const space = spaceFromReq(req);
+  if (space) { req.pvSpace = space; return true; }
 
   // 로컬 요청은 인증 불필요 — 로컬 = 이 머신의 루프백 + (공유 맥이면) 포탈 계정의 프로세스. isTrustedLocal 참고.
   // 공유 맥에서는 그 판정(lsof)이 비싸므로 자격증명을 먼저 보고, 아무것도 없을 때 맨 끝에서만 묻는다.
@@ -2182,6 +2406,7 @@ function apiDocsSearch(docsDir, query, tenant) {
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
         // tenant/cloud/member: never read through a link that leaves the scope root
         if ((scopeRoot || memberRoot) && entry.isSymbolicLink() && !(realInside(scopeRoot, fullPath) && realInside(memberRoot, fullPath))) continue;
+        if (!entry.isFile() && shutBySpaces(fullPath, tenant)) continue;
 
         if (entry.isDirectory()) {
           scan(fullPath, relPath);
@@ -2289,11 +2514,15 @@ const server = http.createServer((req, res) => {
 
   // member 토큰 초크포인트: 허용 목록의 경로 · 메서드만, 토큰의 권한(can) 안에서, 토큰의 폴더(dir)로만.
   // GET 의 dir 은 여기서 본다. POST 의 dir · targetDir 은 readBody 가, 올리기 폼의 dir 은 upload 핸들러가 본다.
-  const member = req.pvMember || null;
+  // 개인 공간 요청은 이 프로세스가 파일을 만지지 않고 그 사람의 막힌 하위 프로세스에 넘긴다.
+  const space = req.pvSpace || null;
+  if (space && !SPACE_ONLY) return serveSpace(req, res, space.sub);
+  const member = space || req.pvMember || null;
   if (member) {
     const need = Object.prototype.hasOwnProperty.call(MEMBER_ROUTES, `${req.method} ${pathname}`) ? MEMBER_ROUTES[`${req.method} ${pathname}`] : null;
     const memberWho = String(member.sub).replace(/[^\w.@-]/g, "_").slice(0, 20); // 로그용 — 줄바꿈 등은 지운다
-    const dirOk = req.method !== "GET" || memberDirIs(member, url.searchParams.get("dir"));
+    const dirOk = !(space && space.all) && (req.method !== "GET" || memberDirIs(member, url.searchParams.get("dir")));
+    if (space && space.all && req.method === "GET" && pathname === SPACE_ARCHIVE) return serveSpaceArchive(req, res, space.spaceRoot);
     if (!need || MEMBER_CAN[member.can] < MEMBER_CAN[need] || !dirOk) {
       console.log(`[member] denied sub=${memberWho} can=${member.can} ${req.method} ${pathname.slice(0, 80)}`);
       return json({ error: need && dirOk ? "권한이 없습니다" : "접근 불가 경로" }, 403);
@@ -2320,7 +2549,7 @@ const server = http.createServer((req, res) => {
   const tenantRoot = reqTenant ? path.resolve(reqTenant.home) + path.sep : null;
   // 문서 핸들러에 넘기는 범위: 테넌트 그대로, member 요청이면 거기에 폴더 뿌리를 더한다(links:"follow" 는 더하지 않는다).
   const docScope = member && member.links !== "follow"
-    ? { ...(reqTenant || {}), memberRoot: path.resolve(member.dir) }
+    ? { ...(reqTenant || {}), memberRoot: path.resolve(member.dir), ...(space ? { spaceRoot: space.spaceRoot } : {}) }
     : reqTenant;
   if (reqTenant) {
     // 브라우저 인계(프레임·입력)는 테넌트 자기 포트(cdpPortForTenant)로만 가므로 연다 — 막혀 있으면 테넌트 인계 화면이
@@ -2748,7 +2977,7 @@ const server = http.createServer((req, res) => {
       if (member && (srcFull === srcBase || dstFull === dstBase)) return json({ error: "접근 불가 경로" }, 403); // 폴더 뿌리 자체는 대상이 아니다
       if (!fs.existsSync(srcFull)) return json({ error: "원본 없음" }, 404);
       try {
-        if (!copyDestOk(scopeRoot, srcFull, dstFull) || !copyDestOk(memberRootOf(docScope), srcFull, dstFull)) return json({ error: "접근 불가 경로" }, 403);
+        if (!copyDestOk(scopeRoot, srcFull, dstFull, docScope) || !copyDestOk(memberRootOf(docScope), srcFull, dstFull, docScope)) return json({ error: "접근 불가 경로" }, 403);
         fs.mkdirSync(path.dirname(dstFull), { recursive: true });
         fs.cpSync(srcFull, dstFull, { recursive: true });
         json({ ok: true, dest: path.relative(dstBase, dstFull) });
@@ -3056,18 +3285,21 @@ const server = http.createServer((req, res) => {
       content = content.replace(/!\[([^\]]*)\]\((?!http|data:)([^)]+)\)/g, (match, alt, imgPath) => {
         const cleanPath = imgPath.startsWith("./") ? imgPath.slice(2) : imgPath;
         const resolvedImg = docDir ? `${docDir}/${cleanPath}` : cleanPath;
-        return `![${alt}](/api/docs/file?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedImg)}${token ? "&token=" + token : ""})`;
+        return `![${alt}](/api/docs/file?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedImg)}${token ? "&token=" + encodeURIComponent(token) : ""})`;
       });
       // 상대 .md 링크를 공유 뷰어 URL로 변환 (안 하면 포탈이 인증 필요 응답)
       content = content.replace(/(?<!!)\[([^\]]*)\]\((?!https?:|data:|mailto:|#|\/)([^)#]+\.md)(#[^)]*)?\)/g, (match, text, linkPath, hash) => {
         const cleanPath = linkPath.startsWith("./") ? linkPath.slice(2) : linkPath;
         const resolvedDoc = docDir ? `${docDir}/${cleanPath}` : cleanPath;
-        return `[${text}](/share?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedDoc)}${token ? "&token=" + token : ""}${hash || ""})`;
+        return `[${text}](/share?dir=${encodeURIComponent(dir)}&path=${encodeURIComponent(resolvedDoc)}${token ? "&token=" + encodeURIComponent(token) : ""}${hash || ""})`;
       });
     }
 
-    const escapedContent = content.replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&/g, "&amp;");
+    const escapedContent = content.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const lang = isCode ? ext.slice(1) : "text";
+    // 문서는 주인이 아닌 사람(팀원 · 직원)도 쓴다. 문서에 든 스크립트가 이 주소(주인의 로그인 쿠키가 있는 곳)에서 돌면
+    // 안 되므로 두 겹으로 막는다: ① 아래 nonce 가 붙은 우리 스크립트만 실행(CSP) ② 마크다운을 그린 결과를 정화(DOMPurify).
+    const nonce = crypto.randomBytes(16).toString("base64");
 
     const html = `<!DOCTYPE html>
 <html lang="ko">
@@ -3076,13 +3308,14 @@ const server = http.createServer((req, res) => {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${title} — PeterVoice</title>
 ${isMarkdown ? `
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\/script>
-<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"><\/script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown-light.min.css">
 ` : `
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1/themes/prism.min.css">
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1/prism.min.js"><\/script>
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1/plugins/autoloader/prism-autoloader.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/prismjs@1/prism.min.js"><\/script>
+<script nonce="${nonce}" src="https://cdn.jsdelivr.net/npm/prismjs@1/plugins/autoloader/prism-autoloader.min.js"><\/script>
 `}
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -3108,11 +3341,27 @@ ${isMarkdown ? `
 <div class="container">
 ${isMarkdown
   ? `<div id="md" class="markdown-body"></div>
-<script>
+<script nonce="${nonce}">
 const raw = ${JSON.stringify(content).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")};
-document.getElementById('md').innerHTML = marked.parse(raw);
+const box = document.getElementById('md');
+if (window.DOMPurify && DOMPurify.isSupported && window.marked) {
+  // 이 주소(포탈)로 가는 요청은 문서 파일만 — 그림인 척 포탈의 다른 기능을 부르지 못하게
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    for (const name of ['src', 'srcset', 'poster', 'background']) {
+      const v = node.getAttribute && node.getAttribute(name);
+      if (!v) continue;
+      let ok = false;
+      try { const u = new URL(v, location.href); ok = u.origin !== location.origin ? name !== 'srcset' : u.pathname === '/api/docs/file'; } catch {}
+      if (!ok) node.removeAttribute(name);
+    }
+  });
+  box.innerHTML = DOMPurify.sanitize(marked.parse(raw), { FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'] });
+} else {
+  box.style.whiteSpace = 'pre-wrap'; // 정화기를 못 받으면 글자로만 보여 준다
+  box.textContent = raw;
+}
 // Mermaid 다이어그램 렌더링
-mermaid.initialize({ startOnLoad: false, theme: 'default' });
+if (window.mermaid) mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' });
 document.querySelectorAll('code.language-mermaid').forEach((el, i) => {
   const pre = el.parentElement;
   const div = document.createElement('div');
@@ -3120,25 +3369,31 @@ document.querySelectorAll('code.language-mermaid').forEach((el, i) => {
   div.textContent = el.textContent;
   pre.replaceWith(div);
 });
-mermaid.run();
+if (window.mermaid) mermaid.run();
 // 이미지 라이트박스
 document.addEventListener('click', e => {
   if (e.target.tagName === 'IMG' && e.target.closest('.markdown-body')) {
     const lb = document.getElementById('lightbox');
     lb.querySelector('img').src = e.target.src;
     lb.classList.add('active');
+  } else if (e.target.closest('#lightbox')) {
+    document.getElementById('lightbox').classList.remove('active');
   }
 });
 <\/script>`
   : `<div class="code-wrap"><code class="language-${lang}">${escapedContent}</code></div>
-<script>Prism.highlightAll();<\/script>`
+<script nonce="${nonce}">Prism.highlightAll();<\/script>`
 }
 </div>
-<div id="lightbox" class="lightbox" onclick="this.classList.remove('active')"><img src="" alt=""></div>
+<div id="lightbox" class="lightbox"><img alt=""></div>
 </body>
 </html>`;
 
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": `script-src 'nonce-${nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'; form-action 'none'`,
+      "X-Content-Type-Options": "nosniff",
+    });
     res.end(html);
   }
   // Git API: /api/git/repos — 디렉토리에서 git 리포 스캔
@@ -3504,7 +3759,7 @@ if (ptyModule && WebSocketServer) {
   }
   setInterval(reapIdleTerminalSessions, 5 * 60 * 1000);
 } else {
-  console.warn("[terminal] WebSocket server disabled (node-pty/ws not available)");
+  if (!SPACE_ONLY) console.warn("[terminal] WebSocket server disabled (node-pty/ws not available)");
 }
 
 // PV_PORTAL_HOST: 바인딩 주소 (예: 127.0.0.1). 터널로만 노출하는 호스트는 루프백에 묶는다.
@@ -3513,5 +3768,8 @@ const PORTAL_HOST = process.env.PV_PORTAL_HOST || "";
 const onListen = () => {
   console.log(`PeterVoice Home Portal running on http://${PORTAL_HOST || "localhost"}:${PORT}`);
 };
-if (PORTAL_HOST) server.listen(PORT, PORTAL_HOST, onListen);
+if (SPACE_ONLY) {
+  process.stdin.on("end", () => process.exit(0)).on("error", () => process.exit(0)).resume(); // 부모 포탈이 끝나면 같이 끝난다
+  server.listen(0, "127.0.0.1", () => process.stdout.write(`PV_SPACE_PORT ${server.address().port}\n`));
+} else if (PORTAL_HOST) server.listen(PORT, PORTAL_HOST, onListen);
 else server.listen(PORT, onListen);

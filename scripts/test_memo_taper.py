@@ -431,6 +431,12 @@ ss.config.pop("session_recent_taper")
 ss._fetch_session_summary = lambda project: short
 logs.clear()
 check("붙이기 — 바꿀 것이 없으면 저장된 그대로 · 로그 없음", ss._build_session_context_prompt("p").endswith(short.strip()) and not logs)
+edge = ai_memo(0, 9, lambda i: ("b", f"답 {i:03d} " + "바" * 400) if i == 0 else ("u", f"질문 {i:03d} 짧은 글"))
+ss._fetch_session_summary = lambda project: edge
+logs.clear()
+check("붙이기 — 줄인 판이 저장분보다 길면(상한을 몇 자만 넘긴 글) 저장된 그대로 · 로그 없음",
+      len(ss.memo_view(edge, T)) > len(edge) and ss._build_session_context_prompt("p").endswith(edge.strip()) and not logs,
+      f"{len(ss.memo_view(edge, T))} vs {len(edge)} · {logs}")
 _real = ss.memo_view
 
 

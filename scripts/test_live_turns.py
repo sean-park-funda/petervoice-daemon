@@ -264,6 +264,27 @@ check("머리말 + 유저 글 + 같이 온 자동 메시지", t.startswith(live_
       and t.index(live_turns.RIDER_HEADER) > t.index("하던 거 말고 B 로 해") and t.endswith("[relay from:x]\n참고"))
 check("같이 온 것이 없으면 구분선도 없다", live_turns.RIDER_HEADER not in live_turns.mid_turn_text("글"))
 
+print("\n[채팅에 바로 보내는 글 — cat <<'PV_SAY']")
+
+
+def _bash(cmd):
+    return {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}
+
+
+check("머리말이 보내는 방법을 알려 준다", "cat <<'PV_SAY'" in live_turns.MID_TURN_HEADER)
+check("적은 글이 text 블록이 되고 도구 블록은 사라진다",
+      live_turns.expand_say([_bash("cat <<'PV_SAY'\n비밀번호: a$b`c`\n\n둘째 줄\nPV_SAY")])
+      == ([{"type": "text", "text": "비밀번호: a$b`c`\n\n둘째 줄"}], len("비밀번호: a$b`c`\n\n둘째 줄")))
+_b, _n = live_turns.expand_say([_bash('cat <<"PV_SAY"\n답\nPV_SAY\npython3 calc.py')])
+check("뒤에 붙은 다른 명령은 도구 블록으로 남는다",
+      _b[0] == {"type": "text", "text": "답"} and _b[1]["input"]["command"] == "python3 calc.py" and _n == 1)
+for _name, _cmd in (("평범한 명령", "ls -la"), ("이름만 나오는 명령", "grep -n PV_SAY live_turns.py"),
+                    ("파일로 쓰는 명령", "cat <<'PV_SAY' > out.md\n글\nPV_SAY"), ("빈 글", "cat <<'PV_SAY'\nPV_SAY"),
+                    ("닫히지 않은 글", "cat <<'PV_SAY'\n글")):
+    check(f"{_name}은 그대로 둔다", live_turns.expand_say([_bash(_cmd)]) == ([_bash(_cmd)], 0))
+_other = [{"type": "text", "text": "글"}, {"type": "tool_use", "name": "Read", "input": {"file_path": "PV_SAY"}}, {"type": "tool_use", "name": "Bash", "input": None}]
+check("다른 블록은 건드리지 않는다", live_turns.expand_say(_other) == (_other, 0))
+
 
 def _reset_cli():
     live_turns._cli.update(at=0.0, ok=False, ver=None, busy=False, known=False, warned=False)
@@ -431,7 +452,7 @@ worker.mark_message_processed = lambda i: marked.append(i)
 worker.decrypt_message = lambda m: m
 worker.resolve_user_id = lambda: None
 worker.rewrite_for_voice = lambda s: s
-worker.resolve_files = lambda files: ([], [])
+worker.resolve_files = lambda files, strict=False: ([], [])
 dsupa._fetch_project_settings = lambda p: {}
 dteam.is_team_project = lambda p: False
 states = []

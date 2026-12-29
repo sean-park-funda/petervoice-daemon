@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 import daemon.globals as g
+from daemon import read_guard
 from daemon.limits import build_claude_env, seat_config_dir, resolve_account_name
 from daemon.globals import (
     config, sessions_lock, shutdown_event, logger,
@@ -509,6 +510,8 @@ def _save_session_context(project: str, retro_override: bool | None, out: dict, 
     killer = None
     timed_out = threading.Event()
     try:
+        # 회고가 켜져 있으면 파일을 읽고 쓴다 — 막이가 있는 방이면 같은 막이 안에서
+        cmd = read_guard.wrap(cmd, project, project_dir or os.getcwd(), claude_env)
         proc = subprocess.Popen(
             # stderr 는 읽지 않으므로 버린다 — PIPE 로 두면 64KB 가 차는 순간 CLI 가 멈춘다
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -925,7 +928,8 @@ def _build_session_context_prompt(project: str) -> str:
         return ""
     try:
         view = memo_view(summary, recent_taper())      # 붙일 때만 줄인다 — 저장분은 그대로(위 「인계 메모를 줄여서 붙이기」)
-        if view != summary:
+        # 상한을 몇 자만 넘긴 글뿐이면 [잘림] 표시 · 제목 줄이 벌어들인 것보다 길다(12-27 실측 32건 중 3건, +11 · +40 · +95자) — 그때는 저장분을 붙인다
+        if view != summary and len(view) < len(summary):
             logger.info(f"[memo] {project} view {len(summary):,} → {len(view):,} chars")
             summary = view
     except Exception as e:  # noqa: BLE001 — 줄이다 틀어지면 저장된 그대로 붙인다(메모 없이 여는 것보다 긴 편이 낫다)

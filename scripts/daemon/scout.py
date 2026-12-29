@@ -32,6 +32,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from daemon import read_guard
 from daemon.globals import config, logger, CLAUDE_CMD, DAEMON_DIR, PROMPTS_DIR, IS_WINDOWS
 from daemon.limits import build_claude_env, seat_config_dir, account_cooldown_notice, resolve_account_name
 from daemon.supabase import get_project_dir, _fetch_project_settings, _fetch_recent_conversation, fetch_prompt_from_supabase
@@ -245,6 +246,7 @@ def run_scout(project: str, task: dict, hb_name: str, hb_text: str, forced: bool
         env = build_claude_env(config, config_dir)
 
         final_text, texts = "", []
+        cmd = read_guard.wrap(cmd, project, project_dir or os.getcwd(), env)   # 정찰도 셸을 쓴다 — 막이가 있는 방이면 같은 막이 안에서
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                 cwd=project_dir or None, env=env, shell=IS_WINDOWS)
         deadline = time.time() + float(st["timeout_sec"])

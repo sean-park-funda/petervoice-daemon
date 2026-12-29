@@ -2,6 +2,7 @@
 
 import os
 import json
+import re
 import threading
 
 import daemon.globals as g
@@ -21,6 +22,21 @@ _GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive.readonly",
 ]
+
+
+# 직원 개인 공간에서 받지 않는 이름 — 프로그램이 도는 방식을 바꾸는 값이다. 막이 규칙은 이 프로세스가 HOME · PATH · 클로드 자리를 보고 만든다
+_NOT_A_SECRET = re.compile(
+    r"^(HOME|PATH|TMPDIR|SHELL|USER|LOGNAME|LANG|LC_\w+|ENV|BASH_ENV|ZDOTDIR|IFS|(HTTPS?|ALL|NO|FTP)_PROXY|MAC_CHROMIUM_TMPDIR|"
+    r"(CLAUDE|ANTHROPIC|PV_|DYLD_|LD_|GIT_|NODE_|PYTHON|SSL_|NPM_CONFIG|AGENT_BROWSER_)\w*)$", re.I)
+
+
+def _env() -> dict:
+    """비밀값을 넣는 곳. 직원 개인 공간이면 이 프로세스의 환경이 아니라 막이 안에서 도는 클로드에게만 줄 표다(limits.build_claude_env)."""
+    return g.member_env if g.MEMBER_SPACE else os.environ
+
+
+def _usable(key: str, value: str) -> bool:
+    return not g.MEMBER_SPACE or (bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)) and not _NOT_A_SECRET.match(key) and "\0" not in value)
 
 
 class SecretsSyncer(threading.Thread):
@@ -90,7 +106,7 @@ class SecretsSyncer(threading.Thread):
         if not self._synced_keys and not had_file:
             return
         for k in self._synced_keys:
-            os.environ.pop(k, None)
+            _env().pop(k, None)
         self._synced_keys = set()
         if had_file:
             SECRETS_ENV_PATH.write_text("", encoding="utf-8")
@@ -107,7 +123,8 @@ class SecretsSyncer(threading.Thread):
         if not secrets:
             # 기기 데몬: 허용된 비밀값이 0개인 것은 정상 상태다 — 받아 둔 것을 지운다
             # (허용을 거두면 1분 안에 그 기기에서 실제로 사라지게). 본기기는 지금처럼 건너뛴다.
-            if g.DEVICE_NAME:
+            # 직원 개인 공간도 같다 — 본인이 연결을 끊으면 곧바로 사라져야 한다
+            if g.DEVICE_NAME or g.MEMBER_SPACE:
                 self._clear_synced()
             return
 
@@ -116,11 +133,11 @@ class SecretsSyncer(threading.Thread):
         for s in secrets:
             key = s.get("key", "").strip()
             value = s.get("value", "").strip()
-            if key and value:
+            if key and value and _usable(key, value):
                 safe_value = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
                 lines.append(f'{key}="{safe_value}"')
                 keys.append(key)
-                os.environ[key] = value
+                _env()[key] = value
 
         SECRETS_ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
         SECRETS_ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -131,7 +148,7 @@ class SecretsSyncer(threading.Thread):
         new_keys = set(keys)
         removed = self._synced_keys - new_keys
         for k in removed:
-            os.environ.pop(k, None)
+            _env().pop(k, None)
         self._synced_keys = new_keys
 
         log_msg = f"[secrets] Synced {len(keys)} secrets: {', '.join(keys)}"

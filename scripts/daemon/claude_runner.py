@@ -10,6 +10,7 @@ import hashlib
 import math
 from datetime import datetime, timezone
 import select
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -55,6 +56,7 @@ import model_families  # scripts/ 바로 아래 — 종류 이름 → 실제 버
 from daemon.models import resolve_claude, resolve_codex
 from daemon import codex_seats
 from daemon import live_turns
+from daemon import read_guard
 from daemon.dispatch import is_automatic
 from daemon.prompts import get_prompt_file, build_system_prompt, build_connected_services_note, apply_roster_placeholder
 
@@ -156,6 +158,8 @@ def _trigger_relogin(project: str, config_dir: str | None = None) -> str:
     macOS 전용 — Windows 는 기존 수동 안내 유지."""
     # 이 턴은 실제 답 없이 끝난다 — 외부 relay 로 온 글이면 워커가 보낸 쪽에 알린다 (external_notice.py)
     external_notice.mark_dead_end("auth")
+    if g.MEMBER_SPACE:
+        return "회사 클로드의 로그인이 풀려 답하지 못했습니다. 회사 관리자에게 알려 주세요."
     if IS_WINDOWS:
         return "(Claude 인증이 만료되었습니다. 관리자에게 재로그인을 요청해주세요.)"
     # 카드 823(2026-11-18): 터미널 전용 폴더(팀원 방)는 엔진을 부르지 않고 터미널 안내문만 돌려준다.
@@ -200,11 +204,9 @@ def _load_wiki_index(project: str) -> str:
     project_dir = get_project_dir(project)
     if not project_dir:
         return ""
-    wiki_index = Path(project_dir) / "wiki" / "index.md"
-    if not wiki_index.exists():
-        return ""
     try:
-        content = wiki_index.read_text(encoding="utf-8").strip()
+        from daemon import read_guard
+        content = read_guard.read_own(project, project_dir, "wiki/index.md").strip()
         if not content:
             return ""
         return f"## 프로젝트 지식 인덱스 (자동 주입)\n\n{content}"
@@ -244,7 +246,7 @@ def build_project_prompt(project: str) -> str:
             common_prompt = common_prompt.replace("{동적으로 키 목록 삽입}", key_list)
 
     global_wiki = ""
-    if not is_demo:
+    if not is_demo and not g.MEMBER_SPACE:   # 회사 전 프로젝트의 색인이다 — 직원 개인 공간에는 넣지 않는다
         global_wiki_path = Path.home() / ".claude-daemon" / "global-graph" / "wiki" / "index.md"
         if global_wiki_path.exists():
             try:
@@ -396,6 +398,8 @@ def _run_claude(
         cmd.extend(["--input-format", "stream-json", "--replay-user-messages"])
     if not is_demo:
         cmd.append("--dangerously-skip-permissions")
+    if g.MEMBER_SPACE:   # 회사 계정에 붙은 MCP 서버 · 회사 설정(훅 · 플러그인)은 쓰지 않는다
+        cmd.extend(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'])
 
     settings_project = real_project if (is_branch or is_kanban) else project
     proj_settings = _fetch_project_settings(settings_project)
@@ -470,6 +474,7 @@ def _run_claude(
         )
         combined = (combined + "\n\n" + workspace_note) if combined else workspace_note
 
+    combined = read_guard.with_note(combined, project)
     if combined:
         # D9-A: unique file per session key to avoid race condition with parallel team members
         _safe_key = _sid_key.replace(":", "_")
@@ -558,7 +563,7 @@ def _run_claude(
         # (2026-11-16, utils 참조). 실패할 때마다 업데이터를 깨워 복구를 당긴다 (2026-12-05).
         proc = popen_retry_missing_binary(
             lambda c: subprocess.Popen(
-                c,
+                read_guard.wrap(c, project, project_dir, claude_env),   # 개인정보 폴더 막이 — 설정이 없으면 c 그대로
                 stdin=subprocess.PIPE if _stream_in else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -588,6 +593,7 @@ def _run_claude(
                 _live_ctx["cancelled"] += _prev_live.cancelled()
                 live_turns.unregister(project, _prev_live)
             _live = live_turns.LiveTurn(project, proc, logger)
+            _live.guarded = read_guard.full(list(proc.args))   # 막이 안에서 도는 턴인가 — 직원 글은 여기에만 넣는다
             _live.base_auto = bool(_live_ctx.get("base_auto"))
             if _prev_live is not None:
                 # 재시도 — 턴은 하나다. 시작 시각과 「이미 읽힌 것」의 집계를 물려받는다(못 읽힌 것은 아래에서 다시 넣으며 센다).
@@ -656,7 +662,8 @@ def _run_claude(
         _await_queued_since = 0.0    # result 뒤에도 안 읽힌 메시지가 있어 CLI 의 다음 턴을 기다리기 시작한 시각
 
         def _stop_note() -> str:
-            dirty = count_dirty_files(project_dir)
+            # 막힌 방의 폴더에서는 git 을 돌리지 않는다 — 그 방의 비서가 저장소 설정(core.fsmonitor)에 적어 둔 명령이 막이 밖에서 돈다
+            dirty = 0 if read_guard.guarded(project) else count_dirty_files(project_dir)
             note = "⏹ 작업이 중단되었습니다"
             if dirty:
                 note += f" — 커밋되지 않은 변경 {dirty}개 파일이 남아 있습니다"
@@ -862,7 +869,11 @@ def _run_claude(
             if etype == "assistant":
                 _amsg = event.get("message", {})
                 total_usage["model"] = _amsg.get("model", "") or total_usage["model"]
-                msg_content = _amsg.get("content", [])
+                # 실행 중 전달에 대한 답(cat <<'PV_SAY')은 도구 줄이 아니라 본문 글로 다룬다 — 바로 보이게 이번 이벤트에서 흘려보낸다.
+                msg_content, _said = live_turns.expand_say(_amsg.get("content", []))
+                if _said:
+                    last_stream_time = 0.0
+                    logger.info(f"[live] {project}: mid-turn answer sent to chat ({_said} chars)")
                 for block in msg_content:
                     if block.get("type") == "tool_use":
                         last_tool_time = time.time()
@@ -1266,6 +1277,7 @@ def _run_claude(
                     "output_tokens": total_usage["output"],
                     "cache_read_tokens": total_usage["cache_read"],
                     "cache_write_tokens": total_usage["cache_write"],
+                    "msg_id": getattr(g.turn_tl, "msg_id", None),
                 })
             except Exception as e:
                 logger.warning(f"[{bot_name}] Usage report failed: {e}")
@@ -1484,6 +1496,7 @@ def _report_codex_usage(api_key: str, project: str, model: str | None, session_i
                 "output_tokens": tokens.get("output_tokens", 0),
                 "cache_read_tokens": tokens.get("cached_input_tokens", 0),
                 "cache_write_tokens": tokens.get("cache_write_input_tokens", 0),
+                "msg_id": getattr(g.turn_tl, "msg_id", None),
             })
         except Exception as e:
             logger.warning(f"[codex] token report failed: {e}")
@@ -1642,6 +1655,45 @@ def _codex_ctx_payload(instructions: str, prompt: str, mode: str) -> str:
     return f"{head}\n{_CODEX_CTX_OPEN}\n{instructions}\n{_CODEX_CTX_CLOSE}\n\n{prompt}"
 
 
+# 코덱스 --json 의 item 가운데 도구가 아닌 것. 여기 없는 종류는 도구를 쓴 것으로 친다 — 0.180.0 에서 셸 명령의 이름이
+# command → command_execution 으로 바뀐 뒤 도구를 쓴 턴이 전부 「도구 없음」으로 판정돼 1800초가 아니라 900초에 끊겼다
+# (2026-12-29, evolution D-20261229-1). 이름이 또 바뀌면 상한은 그대로 길고, 모르는 이름이 로그에 한 번 남는다.
+_CODEX_PLAIN_ITEMS = frozenset({"agent_message", "reasoning", "todo_list", "hook_prompt", "error"})
+# 도구는 맞지만 보일 줄이 없는(또는 아직 없는) 것 — tool_call 은 다른 도구를 감싸는 껍데기다. 0.180.0 실행 파일의 이름 목록과 맞췄다
+_CODEX_SILENT_TOOLS = frozenset({"tool_call", "web_search", "function_call_output", "sub_agent_activity"})
+_CODEX_SHELL_WRAP = re.compile(r"^\S*/(?:zsh|bash|sh) -l?c (.+)$", re.S)
+
+
+def _codex_tool_line(item: dict) -> tuple[bool, str | None]:
+    """코덱스 item 하나 → (도구를 쓴 것인가, 채팅에 보일 도구 줄). 보일 것이 없으면 줄은 None
+    (web_search 는 시작할 때 검색어가 비어 있고 끝날 때 온다)."""
+    kind = item.get("type") or ""
+    if not kind or kind in _CODEX_PLAIN_ITEMS:
+        return False, None
+    if kind in ("command_execution", "command"):   # command · exec_command 는 옛 코덱스의 이름
+        cmd = item.get("command") or item.get("exec_command") or ""
+        cmd = " ".join(map(str, cmd)) if isinstance(cmd, list) else str(cmd)
+        wrapped = _CODEX_SHELL_WRAP.match(cmd)   # 코덱스가 붙인 `/bin/zsh -lc '…'` 는 벗기고 보인다
+        if wrapped and len(cmd) > 2000:   # 파일을 통째로 써 넣는 긴 명령 — shlex 는 길이의 제곱으로 느려져(1MB 12초) 앞부분만 본다
+            cmd = wrapped[1][:2000].lstrip("'\"")
+        elif wrapped:
+            try:
+                parts = shlex.split(wrapped[1])
+            except ValueError:
+                parts = []
+            cmd = parts[0] if len(parts) == 1 else wrapped[1]
+        return True, f"🔧 Shell: {' '.join(cmd.split())[:80]}"
+    if kind == "file_change":
+        paths = [str(c.get("path") or "") for c in item.get("changes") or [] if isinstance(c, dict)] or [str(item.get("file_path") or "")]
+        return True, f"🔧 FileChange: {paths[0]}" + (f" 외 {len(paths) - 1}개" if len(paths) > 1 else "")
+    if kind == "mcp_tool_call":   # 인자는 보이지 않는다 — 대화 내용이 그대로 들어 있을 수 있다
+        return True, f"🔧 {'.'.join(str(x) for x in (item.get('server'), item.get('tool')) if x) or 'MCP'}"
+    if kind == "web_search":
+        query = " ".join(str(item.get("query") or "").split())
+        return True, f"🔧 WebSearch: {query[:60]}" if query else None
+    return True, None
+
+
 def _codex_session_lost(stderr: str) -> bool:
     """코덱스가 이어받을 세션을 못 찾았거나 세션을 못 열었는가 — 그러면 세션을 비우고 새 세션으로 다시 돈다.
 
@@ -1746,10 +1798,12 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         ctx_stable = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, prompt_content] if p)
         combined = "\n\n".join(p for p in [ctx_stable, session_context] if p)
 
+    combined = read_guard.with_note(combined, project)
     bot_name = config.get("bot_name", "bot")
 
     # 지침은 프로젝트 폴더 AGENTS.md 에 쓰지 않는다(2026-11-23) — 예전 데몬이 남긴 블록은 걷어내고 stdin 으로 넣는다.
-    _stripped = _strip_agents_md_block(project_dir)
+    # 막힌 방의 폴더에는 데몬이 직접 쓰지 않는다 — 그 방의 비서가 놓아둔 바로가기를 따라가 다른 폴더의 파일을 고칠 수 있다
+    _stripped = "none" if read_guard.guarded(project) else _strip_agents_md_block(project_dir)
     if _stripped in ("stripped", "removed"):
         logger.info(f"[{bot_name}] Codex: daemon prompt block {_stripped} from {os.path.join(project_dir, 'AGENTS.md')}")
     feed_ctx, ctx_mode, ctx_hash = _codex_ctx_decision(
@@ -1849,7 +1903,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             codex_env["OPENAI_API_KEY"] = openai_key
 
         proc = subprocess.Popen(
-            cmd,
+            read_guard.wrap(cmd, project, project_dir, codex_env),
             stdin=subprocess.PIPE if feed_ctx else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1876,6 +1930,9 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         response_text = ""
         new_session_id = sid
         tool_lines = []
+        used_tools = False      # 상한은 이것으로 정한다 — 첫 명령이 끝나기 전(시작만 온 때)에도 도구를 쓴 턴이다
+        lined_items = set()     # 도구 줄을 이미 찍은 item id (시작 · 끝 두 번 온다)
+        unknown_items = set()
         turn_completed = False
         saw_error = False
         got_message = False
@@ -1888,6 +1945,8 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         stream_interval = config.get("stream_interval_sec", 2.0)
 
         _drain_deadline = None
+        # 이벤트가 몰려 오면 둘째 줄부터 파이썬 버퍼에 남아 다음 출력이 올 때까지 안 읽힌다 — 도구 시작 줄이 그렇게 늦었다(2026-12-29)
+        lines = None if IS_WINDOWS else live_turns.PipeLines(proc.stdout)
 
         while True:
             if shutdown_event.is_set():
@@ -1904,9 +1963,9 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             elapsed = time.time() - process_start_time
             # run_claude 와 동일 규칙: 도구를 한 번이라도 쓴 턴은 상한을 연장한다.
             # (연장 분기가 없어 코덱스만 900초에 끊기던 것을 맞춤 — 2026-09-16)
-            effective_hard_timeout = hard_timeout_with_tools if tool_lines else hard_timeout
+            effective_hard_timeout = hard_timeout_with_tools if used_tools else hard_timeout
             if elapsed > effective_hard_timeout:
-                label = "with-tools" if tool_lines else "no-tools"
+                label = "with-tools" if used_tools else "no-tools"
                 logger.error(f"[{bot_name}] Codex hard timeout ({label}, {effective_hard_timeout}s, elapsed {elapsed:.0f}s) for {project}, killing")
                 proc.kill()
                 return (f"(Codex 실행 시간 초과 - {elapsed:.0f}초 경과)", sid, tool_lines, True)
@@ -1926,8 +1985,8 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
                 ready = _line_ready.is_set()
             else:
                 # 2초 — 조용한 구간(긴 도구 실행 등)에도 멈춤 요청에 빠르게 반응
-                ready_list, _, _ = select.select([proc.stdout], [], [], 2)
-                ready = bool(ready_list)
+                raw = lines.readline(2)
+                ready = raw is not None
 
             if not ready:
                 if proc.poll() is not None:
@@ -1952,7 +2011,8 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
                     return (result, new_session_id, tool_lines, False)
                 continue
 
-            raw = proc.stdout.readline()
+            if lines is None:
+                raw = proc.stdout.readline()
             if not raw:
                 break
 
@@ -1971,11 +2031,11 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             if etype == "thread.started":
                 new_session_id = event.get("thread_id")
 
-            elif etype == "item.completed":
-                item = event.get("item", {})
+            elif etype in ("item.started", "item.completed"):
+                item = event.get("item") or {}
                 item_type = item.get("type", "")
 
-                if item_type == "agent_message":
+                if item_type == "agent_message" and etype == "item.completed":
                     got_message = True
                     msg = item.get("text", "")
                     response_text = response_text + "\n\n" + msg if response_text else msg
@@ -1985,16 +2045,22 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
                     })
                     last_stream_time = time.time()
 
-                elif item_type == "command":
-                    cmd_str = item.get("exec_command", "")
-                    tool_lines.append(f"🔧 Shell: {' '.join(str(cmd_str).split())[:80]}")
-                    api_request(api_key, "POST", "/api/bot/reply", {
-                        "text": "\n".join(tool_lines), "project": project, "is_final": False,
-                    })
-
-                elif item_type == "file_change":
-                    fp = item.get("file_path", "")
-                    tool_lines.append(f"🔧 FileChange: {fp}")
+                else:
+                    is_tool, tool_line = _codex_tool_line(item)
+                    used_tools = used_tools or is_tool
+                    if is_tool and not tool_line and item_type not in _CODEX_SILENT_TOOLS | unknown_items:
+                        unknown_items.add(item_type)
+                        logger.info(f"[{bot_name}] Codex: unknown item type {item_type!r} for {project} — counted as a tool")
+                    # id 가 없는 item 은 시작과 끝을 맞춰 볼 수 없어 끝에서만 찍는다
+                    item_id = item.get("id")
+                    if tool_line and (item_id not in lined_items if item_id else etype == "item.completed"):
+                        lined_items.add(item_id)
+                        tool_lines.append(tool_line)
+                        # 이미 보이던 중간 글을 같이 보낸다 — 도구 줄만 보내면 글이 사라졌다 되살아난다(run_claude 와 같은 모양)
+                        api_request(api_key, "POST", "/api/bot/reply", {
+                            "text": "\n".join(tool_lines) + (f"\n\n{response_text}" if response_text else ""),
+                            "project": project, "is_final": False,
+                        })
 
             elif etype == "turn.completed":
                 turn_completed = True
@@ -2031,7 +2097,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
             return (f"(Codex 오류: exit {proc.returncode})", new_session_id, tool_lines, False)
 
         if not response_text:
-            response_text = "(작업 완료)" if tool_lines else "(응답 없음)"
+            response_text = "(작업 완료)" if used_tools else "(응답 없음)"
 
         if new_session_id:
             # 지침을 넣은 턴이 끝까지 돌았을 때만 표식을 남긴다 — 중간에 깨진 턴이면 다음 턴에 다시 넣는다
@@ -2191,6 +2257,7 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
     proj_settings = ctx["proj_settings"]
     sid = get_gemini_session_id(project)
     combined, prompt = _engine_prompts(project, ctx, sid, prompt)
+    combined = read_guard.with_note(combined, project)
 
     # 모델: 브랜치 > 프로젝트 > config > 기본값. gemini-* 가 아닌 코드(claude/gpt 잔재)는 무시.
     branch_model = branch_data.get("model") if ctx["is_branch"] and branch_data else None
@@ -2238,7 +2305,7 @@ def run_gemini(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, s
         add_sbin_path(gemini_env)
 
         proc = subprocess.Popen(
-            cmd,
+            read_guard.wrap(cmd, project, project_dir, gemini_env),
             stdin=subprocess.PIPE if feed_stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

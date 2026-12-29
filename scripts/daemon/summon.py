@@ -20,6 +20,7 @@ from daemon.api import api_request
 from daemon.limits import add_sbin_path
 from daemon.models import resolve_claude
 from daemon.supabase import get_project_dir
+from daemon import read_guard
 
 SUMMON_POLL_INTERVAL = 10  # seconds
 
@@ -108,10 +109,10 @@ def _parse_mentioned_experts(critic_response: str, all_experts: list[str]) -> li
     return matched if matched else all_experts
 
 
-def _run_claude_once(prompt: str, system_prompt: str, cwd: str) -> str:
+def _run_claude_once(prompt: str, system_prompt: str, cwd: str, room: str) -> str:
     """단일 Claude CLI 호출 (세션 없이)."""
     prompt_file = PROMPTS_DIR / f"_summon_sys_{threading.current_thread().name}.md"
-    prompt_file.write_text(system_prompt, encoding="utf-8")
+    prompt_file.write_text(read_guard.with_note(system_prompt, room), encoding="utf-8")
 
     cmd = [
         CLAUDE_CMD, "-p",
@@ -134,7 +135,7 @@ def _run_claude_once(prompt: str, system_prompt: str, cwd: str) -> str:
 
     try:
         result = subprocess.run(
-            cmd,
+            read_guard.wrap(cmd, room, cwd, env),   # 막이가 있는 방이 부른 전문가도 같은 막이 안에서 돈다
             input=prompt,
             capture_output=True,
             text=True,
@@ -242,7 +243,7 @@ def _run_summon_session(session: dict):
             expert_prompt = EXPERT_PROMPTS.get(expert, f"당신은 {expert} 전문가입니다. 한국어로 답변하세요.")
             expert_input = f"현재 대화 맥락:\n\n{''.join(conversation_log[-6:])}\n\n위 맥락을 보고 {expert} 관점에서 의견을 제시하세요. (라운드 {round_num})"
 
-            opinion = _run_claude_once(expert_input, expert_prompt, cwd)
+            opinion = _run_claude_once(expert_input, expert_prompt, cwd, host_project)
             expert_opinions.append(f"[{expert}] {opinion}")
 
             _update_session(session_id, message={
@@ -269,7 +270,7 @@ def _run_summon_session(session: dict):
 2. 충분하다고 판단되면 `[SUMMON_COMPLETE]`로 시작하는 최종 요약을 작성하세요.
 라운드 {round_num}/{max_rounds}"""
 
-        critic_response = _run_claude_once(critic_input, critic_system, cwd)
+        critic_response = _run_claude_once(critic_input, critic_system, cwd, host_project)
         prev_critic_response = critic_response
 
         _update_session(session_id, message={
@@ -294,6 +295,9 @@ def _run_summon_session(session: dict):
 
             # 결과를 docs/에 저장
             try:
+                from daemon import read_guard
+                if read_guard.guarded(host_project):
+                    raise PermissionError("guarded room — the daemon does not write into its folder")
                 docs_dir = Path(cwd) / "docs" / "summon"
                 docs_dir.mkdir(parents=True, exist_ok=True)
                 result_path = docs_dir / f"summon-{session_id}.md"

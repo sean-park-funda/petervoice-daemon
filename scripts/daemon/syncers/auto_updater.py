@@ -105,11 +105,16 @@ class CliUpdatePolicy:
 class AutoUpdater(threading.Thread):
     CHECK_INTERVAL = 300  # 5 minutes
     MAX_FAILURES = 3
+    # 3회 연속 실패 뒤에도 이 간격마다 한 번은 다시 해 본다. 예전에는 데몬 재시작 전까지
+    # 영구 정지라, 네트워크가 15분만 끊겨도(5분 × 3) 그 맥은 영영 옛 판에 남았다
+    # (11/26 U42·U91 사무실 DNS, 12/16 U12 와이파이 — 망이 돌아온 뒤에도 정지 그대로).
+    PAUSE_RETRY_SEC = 3600
 
     def __init__(self):
         super().__init__(daemon=True, name="auto-updater")
         self._repo_dir = _find_repo_dir()
         self._consecutive_failures = 0
+        self._paused_at = None   # monotonic — MAX_FAILURES 에 닿은 시각
         self._codex_repair_tried = False
         self._codex_broken_seen = 0
         _policy_kw = dict(
@@ -804,8 +809,17 @@ class AutoUpdater(threading.Thread):
         self._update_cli_if_needed()
 
         if self._consecutive_failures >= self.MAX_FAILURES:
-            logger.warning("[updater] Paused after %d consecutive failures", self.MAX_FAILURES)
-            return
+            now = time.monotonic()
+            if self._paused_at is None:
+                self._paused_at = now
+            if now - self._paused_at < self.PAUSE_RETRY_SEC:
+                logger.warning("[updater] Paused after %d consecutive failures (retry in %dm)",
+                               self.MAX_FAILURES, (self.PAUSE_RETRY_SEC - (now - self._paused_at)) // 60 + 1)
+                return
+            # 한 번만 다시 해 본다 — 또 실패하면 카운터가 다시 MAX 에 닿아 한 시간 더 쉰다
+            logger.info("[updater] Retrying after %dm pause", self.PAUSE_RETRY_SEC // 60)
+            self._consecutive_failures = self.MAX_FAILURES - 1
+            self._paused_at = None
 
         branch = config.get("update_branch", "main")
 

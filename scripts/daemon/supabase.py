@@ -99,11 +99,27 @@ def sync_null_directories():
         logger.warning(f"[project] sync_null_directories error: {e}")
 
 
+def own_space_dir(directory: str | None, project: str) -> str:
+    """직원 개인 공간: 서버에 적힌 폴더가 그 사람 폴더 밖이면 쓰지 않는다 — 폴더 주소는 본인이 화면에서 바꿀 수 있고, 이 프로세스는 막이 밖에서 폴더를 만든다."""
+    from daemon.globals import DAEMON_DIR
+    root = os.path.realpath(DAEMON_DIR / "projects")
+    if directory and os.path.realpath(directory).startswith(root + "/"):
+        return directory
+    safe = os.path.join(root, re.sub(r"[^\w-]", "_", project))
+    if directory:
+        logger.warning(f"[member-space] {project}: folder outside this space ignored")
+    return safe
+
+
 def _ensure_pretooluse_hook(directory: str):
     """프로젝트 디렉토리에 graphify PreToolUse 훅이 없으면 설치."""
+    if g.MEMBER_SPACE:
+        return   # 회사의 지식 그래프를 가리키는 훅이다
     import json as _json
     claude_dir = os.path.join(directory, ".claude")
     settings_file = os.path.join(claude_dir, "settings.json")
+    if os.path.islink(claude_dir) or os.path.islink(settings_file):
+        return   # 그 폴더의 비서가 놓아둔 바로가기일 수 있다 — 다른 폴더의 파일을 고치지 않는다
     try:
         existing = {}
         if os.path.exists(settings_file):
@@ -147,6 +163,8 @@ def resolve_real_project(project: str) -> str:
 
 def use_branch_directory(project: str, branch_dir: str) -> str:
     """브랜치 전용 작업 폴더를 준비해 돌려준다 (호출부가 이미 브랜치를 조회했을 때 — 재조회 없이)."""
+    if g.MEMBER_SPACE:
+        branch_dir = own_space_dir(branch_dir, project)
     if not os.path.isdir(branch_dir):
         logger.warning(f"[project] {project} directory missing, creating: {branch_dir}")
     os.makedirs(branch_dir, exist_ok=True)
@@ -173,6 +191,8 @@ def get_project_dir(project: str) -> str:
         project = resolve_real_project(project)
     # 1) API에서 directory 조회
     directory = _fetch_project_directory(project)
+    if g.MEMBER_SPACE:
+        directory = own_space_dir(directory, project)
     if directory:
         os.makedirs(directory, exist_ok=True)
         _ensure_pretooluse_hook(directory)
@@ -222,6 +242,7 @@ def check_force_restart(user_id: int) -> bool:
         return False
     result = api_request(api_key, "GET", "/api/bot/status", timeout=5)
     if result:
+        g.hosts_members = result.get("member_spaces") is True
         return result.get("force_restart", False)
     return False
 

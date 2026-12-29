@@ -12,7 +12,7 @@ from daemon.globals import config, active_projects, active_projects_lock, proces
 from daemon.api import api_request, inject_system_message
 from daemon.supabase import get_project_dir
 from daemon.limits import clear_account_cooldown_if_stale, claude_account_email, seat_config_dir
-from daemon import scout
+from daemon import read_guard, scout
 import usage_api
 
 
@@ -222,7 +222,7 @@ class HeartbeatThread(threading.Thread):
             heartbeat_path = os.path.join(project_dir, "docs", filename)
             if not os.path.exists(heartbeat_path):
                 return f"{filename} 파일 없음 — 태스크가 실행되어도 할 일이 정의되지 않음"
-            content = open(heartbeat_path).read().strip()
+            content = read_guard.read_own(project, project_dir, f"docs/{filename}").strip()
             if not content:
                 return f"{filename}가 비어 있음"
             base = None if "[ ]" in content else f"{filename}에 미완료 항목 없음"
@@ -390,8 +390,7 @@ class HeartbeatThread(threading.Thread):
     def _read_heartbeat_text(self, project: str, hb_name: str) -> str | None:
         """HEARTBEAT 파일 본문(정찰 입력). 없거나 비면 None → 정찰하지 않고 기존 경로로."""
         try:
-            path = os.path.join(get_project_dir(project), "docs", hb_name)
-            text = open(path, encoding="utf-8", errors="replace").read()
+            text = read_guard.read_own(project, get_project_dir(project), f"docs/{hb_name}")
             return text if text.strip() else None
         except Exception:
             return None

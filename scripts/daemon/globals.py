@@ -159,6 +159,9 @@ DAEMON_VERSION = _daemon_version()
 _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument("--config-dir", default=None)
 _args, _ = _parser.parse_known_args()
+# 직원 개인 공간의 하위 프로세스인가 (2026-12-28, member_spaces.py) — 회사 데몬이 `--config-dir ~/.claude-daemon/members/<번호>` 로 띄운다
+MEMBER_SPACE = bool(_args.config_dir) and os.environ.get("PV_MEMBER_SPACE") == "1"
+member_env: dict[str, str] = {}   # 개인 공간: 본인이 등록한 비밀값. os.environ 에 넣지 않는다 — HOME · PATH 를 바꾸면 막이 밖에서 도는 이 프로세스가 속는다(syncers/secrets.py)
 
 # ─── Paths ──────────────────────────────────────────────────────
 DAEMON_DIR = Path(_args.config_dir) if _args.config_dir else Path.home() / ".claude-daemon"
@@ -201,6 +204,7 @@ restart_requested: bool = False
 
 # ─── Thread synchronization ────────────────────────────────────
 sessions_lock = threading.Lock()
+turn_tl = threading.local()   # 지금 이 스레드가 처리하는 글의 번호(msg_id) — 사용량을 보낼 때 같이 싣는다
 tasks_lock = threading.Lock()
 queue_lock = threading.Lock()
 shutdown_event = threading.Event()
@@ -222,6 +226,7 @@ project_locks_lock = threading.Lock()
 active_projects: set = set()
 active_projects_lock = threading.Lock()
 manager_wake_event = threading.Event()
+hosts_members: bool = False   # 서버가 상태 조회에 실어 준다 — 이 계정(회사)의 맥이 직원 개인 공간을 돌린다 (daemon/member_spaces.py)
 
 # ─── Cached / singleton ────────────────────────────────────────
 _project_settings_cache: dict[str, tuple[float, dict]] = {}
