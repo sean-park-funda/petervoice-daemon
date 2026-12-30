@@ -18,7 +18,7 @@ _2026-12-29 라이브. 지금은 Sean 계정과 시험 계정, 그 계정이 기
 |---|---|---|
 | 결정 | 새 결정 카드가 생길 때 | 그 카드 한 장 |
 | 손 필요 | 담당이 인증번호 · 결제 · 서명을 부탁할 때(아래 API) | 그 방 |
-| 부사장 | 물을 것이나 보고가 있을 때(아래 API) | 보낸 쪽이 정한 방 |
+| 질문 · 보고 | 담당이 묻거나 알릴 것이 있을 때(아래 API). Sean 계정에서는 부사장이 쓴다 | 보낸 쪽이 정한 방 |
 | 시킨 일 끝남 | 유저가 직접 쓴 글의 답이 3분 넘게 걸렸고 그 방을 보고 있지 않을 때. 한도 · 오류로 끝나면 「멈췄습니다」로 온다 | 그 방 |
 
 - 종류마다 「모두 · 급한 것만 · 끔」. 「급한 것」은 보낸 쪽이 `urgent` 로 표시한 것과, 결정 카드 중 적용일이 오늘인 것이다. 「시킨 일 끝남」은 급한 것이 없어 모두 · 끔만 있다.
@@ -29,7 +29,9 @@ _2026-12-29 라이브. 지금은 Sean 계정과 시험 계정, 그 계정이 기
 - 클라우드에서 도는 계정은 「시킨 일 끝남」이 아직 오지 않는다(턴 끝 신호를 맥 데몬만 보낸다).
 
 ## 담당이 직접 보내기 — `POST /api/push/notify`
-처음에는 부사장(`coo`)만 쓸 수 있다(웹 env `PUSH_SENDERS`). 다른 담당은 결정 카드와 `hand.py` 를 그대로 쓰면 된다.
+연 프로젝트만 쓸 수 있다(웹 env `PUSH_SENDERS`). 값은 `coo,91:ba-work` 처럼 적는다 — 번호가 붙으면 그 계정의 프로젝트만, 번호가 없으면 어느 계정이든 그 이름의 프로젝트. 비우면 부사장(`coo`)만. 계정이 `PUSH_USERS` 에 없으면 여기 적혀 있어도 `off` 다. 열리지 않은 담당은 결정 카드를 쓴다.
+
+막힌 방의 비서(방 열쇠)도 그 방이 연 프로젝트에 있으면 쓸 수 있다. 직원이 말을 거는 방이라 보이는 이름과 누르면 열리는 곳은 그 방으로 고정되고, `from_project` · `from` · `link` · `card_id` 는 무시한다(2026-12-30).
 
 ```bash
 curl -s -X POST "$API_URL/api/push/notify" -H "X-Api-Key: $API_KEY" -H "Content-Type: application/json" -d '{
@@ -44,7 +46,7 @@ curl -s -X POST "$API_URL/api/push/notify" -H "X-Api-Key: $API_KEY" -H "Content-
 | `text` | 알림에 크게 보이는 한 줄. 120자에서 잘린다 (필수) |
 | `key` | 같은 건을 가르는 이름. 공백 · `#` 없이 120자 이내. 같은 이름으로는 한 번만 울린다 (필수) |
 | `link` | 누르면 열 곳. `/` 로 시작하는 우리 주소만. 없으면 보낸 프로젝트의 채팅 |
-| `from` | 아래 줄에 보이는 이름. 없으면 「부사장」 |
+| `from` | 아래 줄에 보이는 이름. 없으면 보낸 프로젝트의 이름(`coo` 는 「부사장」) |
 | `urgent` | `true` 면 「급한 것만」으로 줄여 둔 때에도 온다 |
 | `minutes` | `hand` 에서 걸릴 시간(분) |
 | `card_id` | 결정 카드에 관한 글이면 그 카드 번호. 이미 그 카드로 울렸으면 다시 울리지 않고, `link` 가 없으면 카드를 연다 |
@@ -66,4 +68,5 @@ curl -s -X POST "$API_URL/api/push/notify" -H "X-Api-Key: $API_KEY" -H "Content-
 - 표: `push_subscriptions`(기기) · `push_log`(보낸 기록, 건 이름은 유저마다 하나). 서버만 읽는다.
 - 코드: 규칙 `lib/push-rules.ts`, 보내기 `lib/push.ts`, 브라우저 `lib/push-client.ts` · `public/sw.js`, 화면 `components/settings/PushSection.tsx` · `components/decisions/DecisionOne.tsx`.
 - 점검: `PV_SESSION_FILE=<시험 계정 세션> node ~/Projects/peter-voice/scripts/push-e2e.mjs` — 진짜 크롬으로 켜기 · 수신 · 끄기를 1분 안에 본다. 시험 계정으로만 돌린다.
+- 담당이 보내는 길의 점검: `python3 ~/Projects/peter-voice/scripts/enterprise-live-test/live7_notify.py` — 시험 계정으로 9가지를 1분 안에 본다.
 - 아침 7시 한 통은 `/api/task-orders/cron`(10분 타이머)이 보낸다.
