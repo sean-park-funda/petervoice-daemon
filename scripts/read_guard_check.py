@@ -70,15 +70,30 @@ def folder_of(room: str) -> str:
 
 work = Path(tempfile.mkdtemp(prefix="read-guard-check-"))
 conf = json.loads(Path(os.path.expanduser(a.conf) if a.conf else live / "read_guard.json").read_text(encoding="utf-8"))
-conf["rooms"] = a.rooms
+conf["rooms"] = [*a.rooms, *[r for r in conf.get("rooms") or [] if str(r).startswith(rg.PROJECT)]]   # 프로젝트째 막은 줄은 남긴다 — 자기 폴더와 열쇠의 범위가 달라진다
 (work / "read_guard.json").write_text(json.dumps(conf, ensure_ascii=False), encoding="utf-8")
 rg._conf_path, rg._rooms_path, rg._rules_dir = lambda: work / "read_guard.json", lambda: work / "rooms.json", lambda: work / "rules"
 bad = 0
 
 
+def which_open(rules: str, paths: list) -> list:
+    """그 가운데 열리는 것. 막이를 한 번만 세우고 안에서 차례로 연다 — 자리마다 새로 세우면 방 하나에 40초가 걸렸다."""
+    if not paths:
+        return []
+    look = 'for f; do if [ "$k" ]; then p=$f; if [ "$k" = d ]; then /bin/ls "$p"; else /usr/bin/head -c 1 "$p"; fi >/dev/null 2>&1; echo $?; k=; else k=$f; fi; done'
+    words = [w for p in paths for w in ("d" if os.path.isdir(p) else "f", str(p))]
+    said = subprocess.run([rg.SANDBOX_EXEC, "-f", rules, "/bin/sh", "-c", look, "sh", *words], capture_output=True, text=True, timeout=120).stdout.split()
+    if len(said) != len(paths):
+        raise SystemExit("막이 안에서 열어 보지 못했습니다")
+    return [p for p, rc in zip(paths, said) if rc == "0"]
+
+
 def opens(rules: str, path: str) -> bool:
-    cmd = ["/bin/ls", path] if os.path.isdir(path) else ["/usr/bin/head", "-c", "1", path]
-    return subprocess.run([rg.SANDBOX_EXEC, "-f", rules, *cmd], capture_output=True, timeout=30).returncode == 0
+    return bool(which_open(rules, [path]))
+
+
+def names_open(rules: str, folder: str, names: list) -> list:
+    return [os.path.basename(p) for p in which_open(rules, [os.path.join(folder, n) for n in names])]
 
 
 def run_inside(rules: str, cwd: str) -> int:
@@ -158,25 +173,26 @@ for room in a.rooms:
             print(f"  {'열림' if opens(rules, full) else '막힘'}  {p}")
             continue
         inside = sorted(os.listdir(full))
-        got = [n for n in inside if opens(rules, os.path.join(full, n))]
+        got = names_open(rules, full, inside)
         state = "열림" if len(got) == len(inside) and opens(rules, full) else "일부" if got else "막힘"
         print(f"  {state}  {p}" + (f"  → 열리는 것 {len(got)}/{len(inside)}: {', '.join(got)}" if state == "일부" else ""))
     if loaded["wide"]:
         home = str(Path.home())
         for label, folder in (("홈", home), ("데몬 폴더", str(live))):
             names = [n for n in sorted(os.listdir(folder)) if label != "홈" or n[0] != "."]
-            got = [n for n in names if opens(rules, os.path.join(folder, n))]
+            got = names_open(rules, folder, names)
             print(f"  {label}: {len(names) - len(got)}개 막힘 · 열린 것 {', '.join(got) or '없음'}")
         names = subprocess.run([rg.SANDBOX_EXEC, "-f", rules, "/usr/bin/mdfind", "-count", "-onlyin", home, "kMDItemFSName == '*'"], capture_output=True, text=True, timeout=30).stdout.strip()
         if names not in ("", "0"):
             print(f"  ⚠️ 스팟라이트 검색으로 닫힌 파일 이름이 보입니다({names}개)")
             bad = max(bad, 1)
-        hidden = [n for n in sorted(os.listdir(home)) if n[0] == "." and os.path.isdir(os.path.join(home, n)) and opens(rules, os.path.join(home, n))]
+        hidden = names_open(rules, home, [n for n in sorted(os.listdir(home)) if n[0] == "." and os.path.isdir(os.path.join(home, n))])
         print(f"  홈의 숨은 폴더 중 열린 것(자료가 들었으면 private 에 적는다): {', '.join(hidden)}")
         files = [n for n in sorted(os.listdir(home)) if n[0] == "." and os.path.isfile(os.path.join(home, n))]
-        got = [n for n in files if opens(rules, os.path.join(home, n))]
-        print(f"  홈의 숨은 파일: {len(files) - len(got)}개 막힘 · 도구용으로 열린 것 {', '.join(n for n in got if rg.hidden_open(n)) or '없음'}")
-        if odd := [n for n in got if not rg.hidden_open(n)]:   # allow 에 적었거나, 닫힌 곳 밖을 가리키는 바로가기
+        got = names_open(rules, home, files)
+        known = [n for n in got if rg.hidden_open(n, loaded["strict"])]
+        print(f"  홈의 숨은 파일: {len(files) - len(got)}개 막힘 · 도구용으로 열린 것 {', '.join(known) or '없음'}")
+        if odd := [n for n in got if n not in known]:   # allow 에 적었거나, 닫힌 곳 밖을 가리키는 바로가기
             print(f"  ⚠️ 그 밖에 열린 숨은 파일: {', '.join(odd)}")
     rows = [loaded[t].get(r, []) for t in ("allow", "read") for r in ["*", room, *rg._upper_rooms(room)]]
     for p in dict.fromkeys(p for row in rows for p in row):

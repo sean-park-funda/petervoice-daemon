@@ -104,7 +104,7 @@ def build_kanban_prompt(card: dict) -> str:
     project_id = card.get("project_id", "")
 
     # Layer 1: Common prompt
-    common_prompt = fetch_prompt_from_supabase("_common") or ""
+    common_prompt = read_guard.guest_common(f"kanban:{card.get('id')}", fetch_prompt_from_supabase("_common") or "")
     if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
         secret_keys = []
         if SECRETS_ENV_PATH.exists():

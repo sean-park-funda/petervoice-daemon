@@ -248,9 +248,11 @@ class Worker(threading.Thread):
 
         # ── 기업용 회사의 직원이 보낸 글 (2026-12-28) — 데몬 명령은 관리자만, 방에는 읽기 막이 ──
         _company_member = member_gate.is_company_member(msg)
-        _notice = member_gate.own_space_notice(text) if g.MEMBER_SPACE else member_gate.blocked_notice(text) if _company_member else None
+        _guest = not _company_member and member_gate.is_guest(msg, project)   # 비밀값까지 닫은 방에 초대된 사람
+        _notice = (member_gate.own_space_notice(text) if g.MEMBER_SPACE else member_gate.blocked_notice(text) if _company_member
+                   else member_gate.guest_notice(text) if _guest else None)
         if _notice:
-            logger.info(f"[{self.bot_name}] company member {msg.get('from_user_id')} tried a daemon command in {project} — refused")
+            logger.info(f"[{self.bot_name}] {'invited user' if _guest else 'company member'} {msg.get('from_user_id')} tried a daemon command in {project} — refused")
             self.reply(_notice, reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
@@ -260,7 +262,7 @@ class Worker(threading.Thread):
             if _company_member and read_guard.note_member(project):
                 logger.info(f"[read-guard] {project} is guarded from now on (a company member wrote here)")
             # 직원 글에 적힌 local_path 는 이 방에 열어 주지 않는다 — 데몬이 방금 내려받은 것만
-            read_guard.note_files(project, _ephemeral_paths if _company_member else downloaded_paths, get_project_dir(project), _company_member)
+            read_guard.note_files(project, _ephemeral_paths if _company_member or _guest else downloaded_paths, get_project_dir(project), _company_member or _guest)
             if read_guard.guarded(project):
                 read_guard.prepare(project, get_project_dir(project))
         except (read_guard.ReadGuardError, OSError) as e:
@@ -272,7 +274,7 @@ class Worker(threading.Thread):
         # ── Claude 재로그인 셀프서비스 (macOS) ──
         # (a) 재로그인 진행 중 + 유저가 코드를 붙여넣음 → Claude 로 보내지 않고 로그인 프로세스에 주입
         from daemon import relogin
-        if relogin.is_pending() and relogin.looks_like_code(text) and not _company_member:
+        if relogin.is_pending() and relogin.looks_like_code(text) and not _company_member and not _guest:
             res = relogin.submit_code(text)
             if res.get("ok"):
                 self.reply("코드를 확인하고 있어요...", reply_to=[msg_id], project=project)
@@ -387,7 +389,7 @@ class Worker(threading.Thread):
             current_task_name = get_current_task(project)
             task_desc = get_task_description(project, current_task_name)
             sys_prompt = build_system_prompt(project, current_task_name, task_desc)
-            common_prompt = fetch_prompt_from_supabase("_common") or ""
+            common_prompt = read_guard.guest_common(project, fetch_prompt_from_supabase("_common") or "")
             if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
                 secret_keys = []
                 if SECRETS_ENV_PATH.exists():
@@ -790,6 +792,9 @@ class Worker(threading.Thread):
                 return False   # 평소 경로가 이유를 알린다
             if closed and not getattr(live, "guarded", False):
                 return False   # 막이 없이 돌고 있는 턴에 직원의 글을 넣지 않는다 — 다음 턴부터 막이 안에서 돈다
+        elif member_gate.is_guest(m, project):
+            if member_gate.guest_notice(text) or not getattr(live, "guarded", False):
+                return False   # 막힌 명령은 평소 경로가 안내하고, 막이를 켜기 전부터 돌던 턴에는 넣지 않는다
         files = m.get("files", [])
         if files and getattr(live, "guarded", False):
             return False   # 돌고 있는 턴의 막이는 이 첨부를 모른다 — 다음 턴에서 연다

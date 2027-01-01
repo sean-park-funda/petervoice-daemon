@@ -17,18 +17,20 @@ def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def make(secret: str, user_id: int, room: str, targets: list[str] = (), device: str | None = None, now: float | None = None) -> str:
+def make(secret: str, user_id: int, room: str, targets: list[str] = (), device: str | None = None, now: float | None = None, whole: bool = False) -> str:
     claims = {"u": user_id, "r": room, "e": int((time.time() if now is None else now) + LIFE_SEC)}
     if device:
         claims["d"] = device
+    if whole:   # room 이 프로젝트 ID 이고, 그 안의 모든 방이 한 묶음이다
+        claims["p"] = 1
     if targets:
         claims["t"] = sorted(targets)[:50]
     payload = _b64(json.dumps(claims, ensure_ascii=False, separators=(",", ":")).encode())
     return f"pvr_{payload}.{_b64(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest())}"
 
 
-def for_room(room: str, targets: list[str]) -> dict:
-    """그 방의 비서가 config.json 대신 읽을 내용. 유저 번호를 아직 모르면(서버가 안 됨) 열쇠는 빈 글이다 — 회사 열쇠로 대신하지 않는다."""
+def for_room(room: str, targets: list[str], whole: str = "") -> dict:
+    """whole = 프로젝트째 막은 방이면 그 프로젝트 ID — 열쇠가 그 프로젝트의 모든 방을 연다. 그 방의 비서가 config.json 대신 읽을 내용. 유저 번호를 아직 모르면(서버가 안 됨) 열쇠는 빈 글이다 — 회사 열쇠로 대신하지 않는다."""
     import daemon.globals as g
     from daemon.supabase import resolve_user_id
     secret, uid = g.config.get("api_key") or "", None
@@ -40,5 +42,5 @@ def for_room(room: str, targets: list[str]) -> dict:
     if g.MEMBER_SPACE:   # 직원 개인 공간 — 그 계정은 본인 것이라 계정의 열쇠를 그대로 쓴다
         return {"api_url": g.config.get("api_url") or "https://www.peter-voice.site", "api_key": secret, "username": g.config.get("username") or ""}
     return {"api_url": g.config.get("api_url") or "https://www.peter-voice.site",
-            "api_key": make(secret, uid, room, targets, g.DEVICE_NAME) if uid else "",
+            "api_key": make(secret, uid, whole or room, targets, g.DEVICE_NAME, whole=bool(whole)) if uid else "",
             "username": g.config.get("username") or ""}

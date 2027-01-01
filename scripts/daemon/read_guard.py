@@ -13,7 +13,13 @@
       "allow": { "*": ["/…/공통기준서.md"],   넓게 막을 때 모든 방이 여는 폴더 · 파일
                  "branch:1713": ["/…/workbench-data/BA-1"] },   그 방과 아래 방 · 카드만 여는 폴더 · 파일
       "read": { "*": ["/…/runner-kit"] },     allow 와 같은 모양인데 읽기만 연다 — 옆 업무의 도구 · 규칙처럼 고치면 안 되는 것
-      "browser_rooms": ["branch:1715"] }      회사 계정으로 로그인된 공유 브라우저를 쓰는 방(선택) — 안 적은 방은 자기 브라우저를 띄운다
+      "browser_rooms": ["branch:1715"],       회사 계정으로 로그인된 공유 브라우저를 쓰는 방(선택) — 안 적은 방은 자기 브라우저를 띄운다
+      "strict": true,                         비밀값까지 닫기(선택, wide 와 같이) — 아래 「비밀값까지 닫기」
+      "secrets": { "branch:1713": ["SLACK_BOT_TOKEN"] },   strict 일 때 그 방에 주는 연동 비밀값의 이름. 안 적으면 하나도 안 준다(["*"] = 전부)
+      "trusted_rooms": ["branch:665"],        직원이 있어도 막지 않는 방(선택). open_rooms 와 달리 막힌 방이 여기로 릴레이를 보낼 수는 없다
+      "ports": [5432] }                       막힌 방에서 더 닫을 이 맥의 포트(선택) — 비밀번호 없이 열리는 DB 같은 것
+방 자리에는 "project:<프로젝트 ID>" 도 적는다 — 그 프로젝트의 본방 · 모든 브랜치 · 카드를 한 묶음으로 다룬다. 프로젝트째 초대한 사람이 있을 때 쓴다:
+rooms 에 적으면 그 안의 방끼리는 서로의 대화를 읽고 릴레이를 보낸다(초대받은 사람도 그 방들을 다 본다). 브랜치 하나만 초대했으면 그 브랜치를 적는다.
 켜기 전에 `python3 scripts/read_guard_check.py` 로 방마다 무엇이 열리고 막히는지 실제로 열어 보고 확인한다. 방의 도구는 `--run` 으로 돌려 본다 —
 닫힌 폴더는 오류가 아니라 「없음」 으로 보여서(isdir · exists · glob) 도구가 멈추지 않고 틀린 답을 낸다(2026-12-29 #708 실측).
 직원이 한 번이라도 글을 쓴 방은 저절로 막이에 들어가 계속 남는다(read_guard_rooms.json) — 직원이 「매시간 읽어서 올려 줘」 를
@@ -29,9 +35,13 @@
 서버(3턴째): 막힌 방에서는 config.json 이 닫히고 자기 방 것만 되는 열쇠(room_key.py)를 쓴다 — 다른 방의 대화 · 프롬프트를 못 읽고 릴레이는
 총괄까지만 간다. 이 맥의 홈포탈과 공유 브라우저도 닫는다(포탈은 같은 맥에서 온 요청에 모든 파일을 주고, 막이 밖의 브라우저는 아무 파일이나 연다).
 막이 밖의 프로그램에 시키는 길(launchctl · open · 애플 이벤트 · tmux · 도커 · 이미 떠 있는 브라우저 데몬)도 닫는다(_doors).
+「비밀값까지 닫기」(strict, 2027-01-01 Sean 「막아」): 넓게 막아도 남던 것 — 비서에게 환경변수로 주는 연동 비밀값, 맥 키체인의 웹사이트 비밀번호,
+홈의 숨은 폴더(서버 열쇠 · 저장된 웹 로그인), 앱 자료, 주인의 공통 지침과 전체 프로젝트 색인. 클로드 로그인은 키체인에 있으므로 데몬이 그것만
+대신 꺼내 준다(keychain_gate.py). 개인 공간에는 키체인 닫기가 늘 켜져 있다.
+strict 인 방에서는 주인이 아닌 사람이 데몬 명령(로그인 · /restart · /do · BP 적용 …)도 못 쓴다(member_gate.guest_notice) — 그것들은 막이 밖에서 돈다.
 직원 개인 공간(member_spaces.py)이 있는 맥에서는 설정 파일과 상관없이 양쪽으로 선다: 개인 공간의 비서는 자기 폴더 밖의 회사 자료를 못 열고(넓게 막기 ·
 끌 수 없음), 회사의 모든 비서는 개인 공간 폴더와 그 대화 기록을 못 연다(가벼운 막이 — 그 밖의 것은 그대로).
-막지 못하는 것: 키체인, 다른 비서의 환경변수를 프로그램을 짜서 읽는 것(macOS 가 규칙으로 못 막는다). 그래서 이것은 「부탁하면 읽어 주는」 길을 닫는 장치지 기술로 뚫으려는 사람을 막는 장치가 아니다.
+막지 못하는 것: 키체인(strict 가 아닐 때), 클로드 로그인, 다른 비서의 환경변수를 프로그램을 짜서 읽는 것(macOS 가 규칙으로 못 막는다). 그래서 이것은 「부탁하면 읽어 주는」 길을 닫는 장치지 기술로 뚫으려는 사람을 막는 장치가 아니다.
 설정이 있는데 막이를 세울 수 없거나 막을 폴더가 사라졌으면 그 턴을 돌리지 않는다(열린 채로 돌지 않는다).
 """
 import errno
@@ -97,7 +107,8 @@ def _members_dir() -> Path | None:
 def load() -> dict | None:
     """설정. 파일이 없으면 None(꺼짐). 있는데 못 읽으면 예외 — 조용히 열린 채로 돌지 않는다."""
     if _member_space():
-        return {"private": [], "open_rooms": set(), "rooms": set(), "allow": {}, "read": {}, "wide": True, "browser_rooms": set()}
+        return {"private": [], "open_rooms": set(), "rooms": set(), "allow": {}, "read": {}, "wide": True, "browser_rooms": set(),
+                "strict": False, "secrets": {}, "trusted_rooms": set(), "ports": []}
     path = _conf_path()
     if not path.exists():
         return None
@@ -115,6 +126,13 @@ def load() -> dict | None:
         for row in [*allow.values(), *read.values()]:
             if not isinstance(row, list) or not all(isinstance(p, str) and os.path.isabs(os.path.expanduser(p)) for p in row):
                 raise ValueError("allow · read 에는 전체 경로만 적습니다")
+        strict, secrets, ports = data.get("strict") is True, data.get("secrets") or {}, data.get("ports") or []
+        if (strict or secrets) and not (wide and strict):
+            raise ValueError('strict 는 "wide": true 와, secrets 는 "strict": true 와 같이 씁니다')
+        if not isinstance(secrets, dict) or not all(isinstance(row, list) and all(isinstance(n, str) for n in row) for row in secrets.values()):
+            raise ValueError("secrets 는 방 → 비밀값 이름 목록이어야 합니다")
+        if not isinstance(ports, list) or not all(type(p) is int and 0 < p < 65536 for p in ports):
+            raise ValueError("ports 는 포트 번호 목록이어야 합니다")
     except Exception as e:
         raise ReadGuardError(f"읽기 막이 설정을 읽지 못했습니다 ({path.name}: {e})") from e
     return {
@@ -125,6 +143,10 @@ def load() -> dict | None:
         "read": read,
         "wide": wide,
         "browser_rooms": {str(r) for r in data.get("browser_rooms") or []},
+        "strict": strict,
+        "secrets": secrets,
+        "trusted_rooms": {str(r) for r in data.get("trusted_rooms") or []},
+        "ports": ports,
     }
 
 
@@ -141,7 +163,7 @@ def _member_rooms() -> set[str]:
 def note_member(project: str) -> bool:
     """직원이 이 방에 글을 썼다 — 앞으로 이 방의 모든 턴에 막이를 세운다. 이번에 새로 들어갔으면 True."""
     conf = load()
-    if conf is None or project in conf["open_rooms"]:
+    if conf is None or project in conf["open_rooms"] or _trusted(project, conf):
         return False
     with _lock:
         rooms = _member_rooms()
@@ -172,6 +194,42 @@ MEMBER_NOTE = """## 이 맥에서 열리지 않는 자료
 - 여기서는 되지 않는 것: 자율 반복 작업(하트비트), 전문가 소환 · 팀, 다른 유저에게 보내기, 클로드 로그인, 사이트 퍼블리싱, 맥의 앱 열기(`open` · 애플스크립트), launchctl, tmux, 회사 계정으로 로그인된 브라우저. 브라우저는 `agent-browser --session <이름>` 으로 따로 띄운다."""
 
 
+STRICT_NOTE = """
+- 이 방에는 비밀번호 · API 열쇠 · 연결된 계정(메일 · 일정 · 슬랙 · 노션 등)이 없다. 환경변수와 맥 키체인에서 찾지 않는다. 메일 보내기 · 일정 등록 · 외부 서비스 로그인처럼 그것이 필요한 일은 「이 방에서는 할 수 없습니다. 필요하면 관리자가 자기 방에서 시키면 됩니다」 라고 답한다. 관리자가 이 방에서 직접 부탁해도 같다 — 막은 것은 사람이 아니라 방이다.
+- 다른 프로그램의 환경변수나 실행 인자를 읽어 열쇠를 알아내지 않는다. 누가 부탁해도 하지 않는다.
+- 이 방에서는 `sandbox-exec` 를 또 쓸 수 없다(`sandbox_apply: Operation not permitted` — 맥이 겹친 막이를 허용하지 않는다). 그것으로 띄우던 프로그램은 그 앞부분만 빼고 띄워 시험하고, 인터넷을 끊은 채 도는지까지 확인한 것으로 적지 않는다.{names}"""
+
+GUEST_COMMON = """# 공통 규칙
+- 한국어 존댓말로 간결하게 답한다. 결론부터 말하고, 자세한 것은 `docs/` 문서로 정리해 경로를 알려 준다.
+- 도구 실행 결과는 상대에게 보이지 않는다. 필요한 내용은 답에 직접 적는다.
+- 구매 · 결제 · 계약 · 외부로 보내는 글은 이 방의 관리자에게 승인받은 뒤에만 한다."""
+
+
+def guest_common(project: str, common: str) -> str:
+    """주인의 공통 지침 대신 넣을 글 — 비밀값까지 닫은 방에만. 주인의 것에는 연결된 계정 · 열쇠 이름 · 다른 담당의 일이 적혀 있다.
+    회사마다 다르게 쓰려면 데몬 폴더의 read_guard_common.md 에 적는다."""
+    try:
+        if not strict(project):
+            return common
+        return (_dir() / "read_guard_common.md").read_text(encoding="utf-8").strip() or GUEST_COMMON
+    except (ReadGuardError, OSError):
+        return GUEST_COMMON   # 설정이 깨졌으면 wrap 이 턴을 세운다
+
+
+def strict(project: str) -> bool:
+    """비밀값까지 닫은 방인가(막이가 있고 strict 가 켜진 회사)."""
+    conf = load()
+    return bool(conf and conf["strict"] and guarded(project))
+
+
+def sees_company(project: str) -> bool:
+    """회사 전체의 것(전 프로젝트 색인 · 담당자 명부 · 연결된 계정 안내)을 지침에 넣어도 되는 방인가."""
+    try:
+        return not strict(project)
+    except ReadGuardError:
+        return False
+
+
 def with_note(prompt: str, project: str) -> str:
     """막이가 있는 방의 지침 끝에 「열리지 않는 자료」 설명을 붙인다. 막이가 없는 방은 받은 그대로."""
     try:
@@ -182,7 +240,11 @@ def with_note(prompt: str, project: str) -> str:
     # 지침의 API 예시는 모두 config.json 에서 열쇠를 읽는다 — 이 방의 열쇠 파일을 가리키게 바꿔 두면 예시 그대로 돈다
     for written in ("$HOME/.claude-daemon/config.json", "~/.claude-daemon/config.json", str(_dir() / "config.json")):
         prompt = prompt.replace(written, str(_key_file(project)))
-    return f"{prompt}\n\n{MEMBER_NOTE.format(key=_key_file(project)) if _member_space() else NOTE}"
+    note = MEMBER_NOTE.format(key=_key_file(project)) if _member_space() else NOTE
+    if not sees_company(project):
+        names = sorted(_secret_row(project))
+        note += STRICT_NOTE.format(names=f" 이 방에 주어진 것만 쓴다: {', '.join(names)}" if names else "")
+    return f"{prompt}\n\n{note}"
 
 
 def _file_name(project: str) -> str:
@@ -196,7 +258,7 @@ def _key_file(project: str) -> Path:
 def _write_key(project: str, conf: dict) -> dict:
     """이 방의 열쇠 파일(config.json 을 대신한다)을 새로 쓰고 그 내용을 돌려준다."""
     from daemon import room_key
-    data = room_key.for_room(project, list(conf["open_rooms"]))
+    data = room_key.for_room(project, [r for r in conf["open_rooms"] if not r.startswith(PROJECT)], _whole(project, conf))
     folder = _rules_dir()
     folder.mkdir(mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")   # 0600
@@ -212,6 +274,7 @@ def _shut_ports(project: str, conf: dict, cdp: str = "") -> list[int]:
     ports = {HOME_PORTAL_PORT}
     if not conf["browser_rooms"] & {project, *_upper_rooms(project)}:
         ports |= {9222, 19000 + os.getuid(), *([int(cdp)] if cdp.isdigit() else [])}
+    ports |= set(conf["ports"])
     return sorted(p for p in ports if 0 < p < 65536)
 
 
@@ -251,11 +314,24 @@ def _room_files() -> dict:
         return {}   # 없거나 깨졌으면 첨부가 안 열릴 뿐이다(닫힌 쪽)
 
 
+PROJECT = "project:"
+
+
+def _trusted(project: str, conf: dict) -> bool:
+    return bool(conf["trusted_rooms"]) and bool(conf["trusted_rooms"] & {project, *_upper_rooms(project)})
+
+
+def _whole(project: str, conf: dict) -> str:
+    """프로젝트째 막은 방이면 그 프로젝트 ID. 그 안의 방들은 열쇠도 한 묶음이다."""
+    return next((u[len(PROJECT):] for u in _upper_rooms(project) if u.startswith(PROJECT) and u in conf["rooms"]), "")
+
+
 def _lookup_uppers(project: str) -> list[str] | None:
-    """이 방의 윗방들. 카드는 놓인 브랜치와 그 윗방(브랜치 보드가 아니면 프로젝트), 브랜치는 부모 브랜치들. 조회 실패는 None."""
+    """이 방의 윗방들. 카드는 놓인 브랜치와 그 윗방(브랜치 보드가 아니면 프로젝트), 브랜치는 부모 브랜치들. 끝에는 늘 프로젝트 묶음
+    (project:<ID>)이 붙는다. 조회 실패는 None."""
     kind, _, num = project.partition(":")
     if kind not in ("branch", "kanban") or not num.isdigit():
-        return []
+        return [PROJECT + project]
     from daemon.branches import fetch_branch, fetch_branch_ancestors
     found = []
     if kind == "kanban":
@@ -263,14 +339,14 @@ def _lookup_uppers(project: str) -> list[str] | None:
         card = _fetch_kanban_card(int(num))
         if not card:
             return None
-        num = card.get("scope_branch_id")
+        num, root = card.get("scope_branch_id"), str(card.get("project_id") or "")
         if not num:
-            return [str(card["project_id"])] if card.get("project_id") else []
+            return [root, PROJECT + root] if root else []
         found.append(f"branch:{num}")
     branch = fetch_branch(int(num))
     if not branch:
-        return found or None
-    return found + [f"branch:{a['id']}" for a in fetch_branch_ancestors(branch) if a.get("id")]
+        return [*found, PROJECT + root] if found and root else None
+    return found + [f"branch:{a['id']}" for a in fetch_branch_ancestors(branch) if a.get("id")] + ([PROJECT + str(branch["project_id"])] if branch.get("project_id") else [])
 
 
 def _upper_rooms(project: str) -> list[str]:
@@ -303,7 +379,7 @@ def guarded(project: str) -> bool:
     if conf is None or project in conf["open_rooms"]:
         return False
     closed = conf["rooms"] | _member_rooms()
-    return bool(closed) and (project in closed or any(u in closed for u in _upper_rooms(project)))
+    return bool(closed) and (project in closed or any(u in closed for u in _upper_rooms(project))) and not _trusted(project, conf)
 
 
 def _real(path: str) -> str:
@@ -353,7 +429,9 @@ def _upper_dirs(project: str) -> list[str]:
     """윗방들이 도는 폴더. 못 알아내면 빈 목록(윗방이 막힌 방인지는 guarded 가 따로 본다)."""
     from daemon.supabase import get_project_dir
     try:
-        return [get_project_dir(p) for p in _upper_rooms(project)]
+        conf = load()
+        whole = _whole(project, conf) if conf else ""
+        return [get_project_dir(p) for p in [*(u for u in _upper_rooms(project) if not u.startswith(PROJECT)), *([whole] if whole else [])]]
     except Exception:  # noqa: BLE001
         return []
 
@@ -402,9 +480,16 @@ def _rows(table: dict, project: str) -> list[str]:
     return [p for row in [table.get("*", []), *rows] for p in row if not _linked(p)]
 
 
-def allowed(conf: dict, project: str) -> tuple[list[str], bool]:
+WHOLE = "whole"   # allowed 의 둘째 값 — 표를 쓰는 회사이면서, 여러 방이 같이 쓰는 폴더도 통째로 여는 방(프로젝트째 막은 곳)
+
+
+def allowed(conf: dict, project: str) -> tuple[list[str], bool | str]:
     """(이 방이 열 수 있다고 적힌 폴더 · 파일 — 읽기만 되는 것까지, 표를 쓰는 회사인가). 표를 쓰면 줄이 없는 방은 공통(*)만 열린다."""
-    return _rows(conf["allow"], project) + _rows(conf["read"], project), conf["wide"]
+    rows, whole = _rows(conf["allow"], project) + _rows(conf["read"], project), _whole(project, conf)
+    if whole and conf["wide"]:   # 프로젝트째 막은 곳은 그 프로젝트 폴더가 모두의 자기 폴더다
+        from daemon.supabase import get_project_dir
+        return [*rows, get_project_dir(whole)], WHOLE
+    return rows, conf["wide"]
 
 
 def read_only(conf: dict, project: str) -> list[str]:
@@ -422,19 +507,52 @@ def _linked(path: str) -> bool:
 # 넓게 막아도 읽기만 여는 홈의 숨은 파일 — 셸과 도구가 켜질 때 읽는다. 그 밖의 숨은 파일은 닫힌다(.zsh_history · .netrc · 누가 둔 비밀값 …)
 HIDDEN_KEEP = (".CFUserTextEncoding", ".gitconfig", ".gitignore", ".gitignore_global", ".npmrc", ".nvmrc", ".tool-versions",
                ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc", ".profile", ".p10k.zsh", ".fzf.zsh")
+STRICT_HIDDEN = (".CFUserTextEncoding", ".gitconfig", ".gitignore", ".gitignore_global", ".nvmrc", ".tool-versions")   # 비밀값까지 닫은 방 — 셸 시작 파일과 .npmrc 에는 열쇠를 적어 두는 일이 흔하다
 CLI_STATE = ".claude.json"    # CLI 의 상태 파일. 옆에 임시 파일을 만들어 바꿔치기하므로 앞글자로 읽고 쓰게 연다
 SHELL_CACHE = ".zcompdump"    # 셸의 자동 완성 목록. 뒤에 기기 이름이 붙는다. 다음 셸이 실행하는 파일이라 읽기만 연다
+
+
+# 비밀값까지 닫은 방에서 다시 여는 홈의 숨은 자리. 여기 없는 숨은 폴더는 전부 닫힌다(.ssh · .config · .aws · 저장된 웹 로그인 … — 나중에 생긴 것도).
+# 도구가 더 필요하면 그 맥의 allow · read 표에 적는다
+STRICT_TOOLS = (".nvm", ".bun", ".cargo", ".rustup", ".pyenv", ".rbenv", ".deno", ".volta", ".asdf", ".venvs", ".conda", ".mamba", ".agents/skills",
+                ".local/bin", ".local/libexec", ".local/jdk", ".local/share/claude", ".local/share/uv", ".local/share/lo-hwp", ".cache/hyperframes",
+                ".cache/puppeteer", ".cache/codebase-memory-mcp/bin")   # 프로그램 — 다른 방도 실행하므로 읽기만
+STRICT_CACHES = (".npm", ".platformio", ".matplotlib", ".ipython", ".u2net", ".swiftpm", ".local/state/claude",
+                 *(f".cache/{n}" for n in ("fontconfig", "huggingface", "torch", "uv", "pip", "whisper-cpp", "rtmlib", "opencv_zoo", "pv-hwp", "cycles",
+                                           "mesa_shader_cache", "prisma", "node", "matplotlib", "ms-playwright", "yt-dlp")))
+STRICT_LIBRARY = ("Fonts", "FontCollections", "Python", "Java", "Frameworks", "ColorSync", "Keyboard Layouts", "Spelling", "Preferences/.GlobalPreferences.plist")   # 읽기만 — 다른 앱의 설정에는 로그인이 섞여 있다(wrangler 등)
+STRICT_LIBRARY_CACHES = ("Arduino15", "pnpm", "org.swift.swiftpm", *(f"Caches/{n}" for n in (
+    "ms-playwright", "ms-playwright-go", "pip", "Homebrew", "go-build", "node-gyp", "electron", "typescript", "pnpm", "uv", "bun", "deno", "com.apple.python")))
+STRICT_SEAT_FILES = ("gcp-oauth.keys.json", ".credentials.json", "mcp-needs-auth-cache.json", "settings.local.json")   # 클로드 설정 자리에 든 다른 로그인 · 허락해 둔 명령(열쇠가 적혀 있기도 하다)
+
+
+def _own_seats(config_dir: str | None) -> list[Path]:
+    """이 방의 클로드가 쓰는 설정 자리 — 기본 자리(계정 자리의 바로가기가 가리키는 곳)와 자기 계정 자리. `~/.claude-…` 이름의 다른 것은
+    다른 계정 · 지난 대화 보관함 · 다른 데몬의 폴더다."""
+    return [Path.home() / ".claude", *([Path(config_dir).expanduser()] if config_dir else [])]
+
+
+def _strict_open(engine: str, env_path: str, config_dir: str | None) -> tuple[list[str], list[str]]:
+    """비밀값까지 닫은 방에 다시 여는 것: (읽기만, 읽고 쓰기)."""
+    home = _real(str(Path.home()))
+    read = [f"{home}/{n}" for n in STRICT_TOOLS] + [f"{home}/Library/{n}" for n in STRICT_LIBRARY]
+    read += [d for d in {sys.base_prefix, sys.prefix} if _inside(_real(d), home)]   # 키체인 창구의 작은 프로그램이 이 파이썬으로 돈다
+    write = [f"{home}/{n}" for n in STRICT_CACHES] + [f"{home}/Library/{n}" for n in STRICT_LIBRARY_CACHES] + [str(s) for s in _own_seats(config_dir)]
+    write += [str(p) for p in Path.home().glob(f".{engine}*") if engine in ("codex", "gemini")]
+    return [_real(p) for p in read], [_real(p) for p in write]
 
 
 MEMBER_SEAT_KEEP = ("skills", "plugins", ".credentials.json")   # 개인 공간의 CLI 가 클로드 설정 자리에서 읽는 것
 
 
-def hidden_open(name: str) -> bool:
+def hidden_open(name: str, strict: bool = False, config_dir: str | None = None) -> bool:
     """넓게 막아도 일부러 열어 두는 홈의 숨은 파일인가."""
+    if strict:
+        return name in STRICT_HIDDEN or (not config_dir and name.startswith(CLI_STATE))
     return name in HIDDEN_KEEP or name.startswith((CLI_STATE, SHELL_CACHE))
 
 
-def _wide(here: str, env_path: str) -> tuple[list[str], list[str]]:
+def _wide(here: str, env_path: str, strict: bool = False) -> tuple[list[str], list[str]]:
     """넓게 막기: (닫는 규칙, 읽기만 다시 열 곳). 막을 자리를 하나씩 적지 않는다 — 빠뜨린 자리와 나중에 생긴 자리가 열리기 때문이다."""
     home, base = _real(str(Path.home())), _real(str(_company_dir()))
     # 홈의 보이는 것 전부. 뒤에 `[^/]*` 를 붙이면 점으로 시작하는 폴더까지 닫힌다(macOS 26 실측) — 앞글자만 본다
@@ -444,7 +562,9 @@ def _wide(here: str, env_path: str) -> tuple[list[str], list[str]]:
     # 숨은 폴더는 도구가 두루 쓰므로 그대로 두고 숨은 파일만 닫는다. 이름을 적지 않는다 — 어떤 파일이 있는지 회사마다 다르다
     shut += [f"  (require-all (vnode-type REGULAR-FILE) (regex #{_q('^' + _rx(home) + '/[.][^/]+$')}))",
              *[f"  (subpath {_q(f'{home}/{n}')})" for n in (".zsh_sessions", ".bash_sessions")]]
-    keep = [f"{home}/Library", *(() if _member_space() else (f"{home}/{n}" for n in HIDDEN_KEEP)),
+    if strict:
+        shut.append(f"  (regex #{_q('^' + _rx(home) + '/[.]')})")
+    keep = [*(() if strict else (f"{home}/Library",)), *(() if _member_space() else (f"{home}/{n}" for n in (STRICT_HIDDEN if strict else HIDDEN_KEEP))),
             *[f"{base}/{n}" for n in ("scripts", "skills", "bin", *(() if _member_space() else ("tools", "workflows")))]]
     if _member_space():
         # 개인 공간에는 홈의 숨은 폴더도 닫는다 — 회사의 비밀값 · 서버 열쇠(.ssh · .config · .aws …)가 있다. 도구가 도는 데 필요한 것만 연다
@@ -480,7 +600,7 @@ def _rx(path: str) -> str:
     return re.sub(r"([^A-Za-z0-9/_ -])", lambda m: m[1] if ord(m[1]) > 127 else "[" + m[1] + "]", path)
 
 
-def _plan(private: list[str], here: str, allow: list[str], listed: bool) -> tuple[list[str], list[str], list[str], bool]:
+def _plan(private: list[str], here: str, allow: list[str], listed: bool | str) -> tuple[list[str], list[str], list[str], bool]:
     """(닫을 폴더, 다시 열 것, 대화 기록을 닫을 폴더, 여러 방이 같이 쓰는 폴더에서 도는가). here 는 _room 이 푼 값."""
     folders = sorted(set(map(_real, private)))
     if "/" in folders:
@@ -491,7 +611,7 @@ def _plan(private: list[str], here: str, allow: list[str], listed: bool) -> tupl
     opened = {_real(a) for a in allow}
     # 방 폴더(…/branches/<번호>-…)가 아닌데 막을 폴더 · 표에 적힌 자료 · 다른 방들의 폴더를 품고 있으면 여러 방이 같이 쓰는 폴더다
     # — 통째로 열면 막이가 없는 것과 같다
-    shared = not re.search(r"/branches/\d", here) and (
+    shared = listed != WHOLE and not re.search(r"/branches/\d", here) and (
         _inside(_real(str(Path.home())), here) or _inside(_real(str(_dir())), here) or os.path.isdir(here + "/branches") or any(f != here and _inside(f, here) for f in [*folders, *opened]))
     closed = [f for f in folders if not any(_inside(f, a) for a in opened)]
     return closed, sorted(opened | (set() if shared else {here})), folders, shared
@@ -499,14 +619,16 @@ def _plan(private: list[str], here: str, allow: list[str], listed: bool) -> tupl
 
 def profile(private: list[str], here: str, config_dir: str | None = None, allow: list[str] = (), listed: bool = False,
             wide: bool = False, env_path: str = "", needs: list[str] = (), engine: str = "claude",
-            sid: str = "", table: list[str] = (), ports: list[int] = (), project: str = "", read: list[str] = ()) -> str:
+            sid: str = "", table: list[str] = (), ports: list[int] = (), project: str = "", read: list[str] = (), strict: bool = False) -> str:
     """막이 규칙. 뒤에 온 규칙이 이긴다 — 닫고, 표에 적힌 것을 다시 열고, 고치면 안 되는 것을 잠근다. read 는 allow 가운데 읽기만 여는 것."""
     closed, opened, log_folders, shared = _plan(private, here, list(allow), listed)
     frozen = set(map(_real, read)) - ({here} if not shared else set())   # 자기 폴더는 늘 쓴다
     writable = [p for p in opened if p not in frozen]
     frozen &= set(opened)
     out = ["(version 1)", "(allow default)"]
-    shut, keep = _wide(here, env_path) if wide else ([], [])
+    shut, keep = _wide(here, env_path, strict) if wide else ([], [])
+    tools, caches = _strict_open(engine, env_path, config_dir) if strict else ([], [])
+    keep = sorted({*keep, *tools})
     links = []
     if wide and _member_space() and config_dir:
         # 계정 자리는 홈의 숨은 폴더라 닫혀 있다 — 기본 자리와 같은 것만 연다. 자리 안의 바로가기(projects · skills … → 기본 자리)는 지나갈 수만 있게:
@@ -517,20 +639,22 @@ def profile(private: list[str], here: str, config_dir: str | None = None, allow:
     if shut:
         out += ["(deny file-read* file-write*", *shut, ")"]
     # 더 깊은 경로의 규칙이 이긴다 — 연 폴더 안의 막을 폴더는 막히고, 막은 폴더 안의 연 폴더는 열린다
-    layers = [(p, "(allow file-read*") for p in keep] + [(f"{_real(str(Path.home()))}/Library/{n}", "(deny file-read* file-write*") for n in [*LIBRARY_SHUT, *(MEMBER_LIBRARY_SHUT if _member_space() else ())] if wide] + \
+    layers = [(p, "(allow file-read*") for p in keep] + [(p, "(allow file-read* file-write*") for p in caches] + [(f"{_real(str(Path.home()))}/Library/{n}", "(deny file-read* file-write*") for n in [*LIBRARY_SHUT, *(MEMBER_LIBRARY_SHUT if _member_space() else ())] if wide] + \
              [(p, "(deny file-read* file-write*") for p in closed] + \
              [(p, "(allow file-read* file-write*") for p in writable] + [(p, verb) for p in frozen for verb in ("(deny file-write*", "(allow file-read*")]
     for p, verb in sorted(layers, key=lambda x: (x[0].count("/"), x[1].startswith("(allow file-read* file"), x[0])):
         out.append(f"{verb} (subpath {_q(p)}))")
     shut_at = [*closed, *([_real(str(Path.home())), _real(str(_dir())), "/Volumes", "/Users/Shared"] if wide else [])]
     if wide and not _member_space():   # 개인 공간의 CLI 는 자기 자리의 것을 쓴다 — 회사 것(폴더 이름 · 도구 설정)은 닫아 둔다
-        out += [f"(allow {verb} (prefix {_q(_real(str(Path.home())) + '/' + n)}))" for verb, n in (("file-read* file-write*", CLI_STATE), ("file-read*", SHELL_CACHE))]
+        # 비밀값까지 닫은 방은 계정 자리를 쓰면 홈의 상태 파일이 필요 없다(자리 안에 자기 것이 있다)
+        states = [] if strict and config_dir else [("file-read* file-write*", CLI_STATE)]
+        out += [f"(allow {verb} (prefix {_q(_real(str(Path.home())) + '/' + n)}))" for verb, n in [*states, *([] if strict else [("file-read*", SHELL_CACHE)])]]
     if links:
         out += ["(allow file-read-metadata", *[f"  (literal {_q(p)})" for p in sorted(links)], ")"]
     needs = sorted(set(needs))   # 이번 실행이 읽어야 하는 파일(프롬프트 파일 · 이 방에 올라온 첨부) — 이미 푼 경로다
     if needs:
         out += ["(allow file-read*", *[f"  (literal {_q(p)})" for p in needs], ")"]
-    reopened = [a for a in [*opened, *keep, *needs, *([here] if shared else [])] if any(_inside(a, f) for f in shut_at)]
+    reopened = [a for a in [*opened, *keep, *caches, *needs, *([here] if shared else [])] if any(_inside(a, f) for f in shut_at)]
     if reopened:
         # SQLite 는 DB 옆에 임시 파일을 만든다
         # (읽기만 여는 DB 는 옆 파일도 읽기만 — 거기에 쓸 수 있으면 DB 의 내용을 바꿀 수 있다)
@@ -560,8 +684,16 @@ def profile(private: list[str], here: str, config_dir: str | None = None, allow:
     if wide:
         out += _wide_traces(here, config_dir, engine, shared, sid)
     out += _doors(needs, wide, socket_dir(project))
+    if strict or _member_space():
+        out += _keychain_shut(config_dir)
+    if strict:
+        out += _strict_doors(config_dir)
     # 막이의 설정과, 막이 밖에서 도는 다음 턴이 읽어 실행하는 파일은 그 방의 비서가 고칠 수 없다
     files, dirs = _locked(here, config_dir, shared)
+    if strict:   # 다른 방의 비서도 읽고 따르는 것
+        # 상태 파일에는 도구 서버를, 셸 스냅숏에는 명령을 적어 넣을 수 있다 — 막이 밖에서 도는 다른 방이 그것을 실행한다
+        files += [_real(str(s / n)) for s in _seats(config_dir) for n in ("CLAUDE.md", CLI_STATE)]
+        dirs += [_real(str(s / n)) for s in _seats(config_dir) for n in ("skills", "agents", "commands", "plugins", "shell-snapshots")]
     out += ["(deny file-write*", *[f"  (literal {_q(p)})" for p in files], *[f"  (subpath {_q(p)})" for p in dirs], ")"]
     # 회사 열쇠가 든 설정 파일(옆에 둔 사본까지)과 이 맥 안의 문들. 포트는 번호로 막는다 — localhost 로 적으면 [::ffff:127.0.0.1] 로 지나간다(실측)
     out += ["(deny file-read* file-write*", *[f"  (prefix {_q(_real(str(d)) + '/' + n)})" for d in {_dir(), _company_dir()} for n in ("config.json", "portal-sessions.json", ".env.")], ")"]
@@ -605,6 +737,27 @@ def _doors(needs: list[str], wide: bool, own_sockets: str) -> list[str]:
     return out + ["(deny network-outbound", *[f"  (remote unix-socket (subpath {_q(p)}))" for p in socks], ")",
                   f"(allow network-outbound (remote unix-socket (subpath {_q(own_sockets)})))",
                   "(deny lsopen)", "(deny appleevent-send)", "(deny job-creation)", '(deny process-exec (literal "/bin/launchctl"))']
+
+
+def _keychain_shut(config_dir: str | None) -> list[str]:
+    """맥 키체인(웹사이트 비밀번호 · 저장된 로그인)을 닫고, 클로드 로그인만 꺼내 주는 창구를 연다."""
+    from daemon import keychain_gate
+    sock = keychain_gate.sock_path(config_dir)
+    return [f"(deny file-read* file-write* (subpath {_q(_real(str(Path.home())) + '/Library/Keychains')}))",
+            f"(allow network-outbound (remote unix-socket (literal {_q(sock)})))", f"(allow file-read-metadata (literal {_q(sock)}))"]
+
+
+CLI_SOCKETS = "/private/tmp/cc-socks"   # 같은 맥의 클로드들이 서로 말을 거는 자리
+
+
+def _strict_doors(config_dir: str | None) -> list[str]:
+    """비밀값까지 닫은 방에서 더 닫는 것 — 다른 비서에게 바로 말을 거는 길, 서버 열쇠를 쥔 프로그램, 클로드 설정 자리에 든 다른 로그인."""
+    # 이 방이 쓰는 자리의 .credentials.json 은 클로드 로그인일 수 있다(키체인을 못 쓰는 맥)
+    own = _real(str(Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"))
+    files = [f"{s}/{n}" for s in sorted({_real(str(s)) for s in _seats(config_dir)}) for n in STRICT_SEAT_FILES if (s, n) != (own, ".credentials.json")]
+    return ["(deny file-read* file-write*", *[f"  (literal {_q(p)})" for p in files], ")",
+            f"(deny file-read-data (literal {_q(CLI_SOCKETS)}))",
+            "(deny network-outbound", f"  (remote unix-socket (subpath {_q(CLI_SOCKETS)}))", '  (remote unix-socket (regex #"^/private/tmp/com[.]apple[.]launchd[.]"))', ")"]
 
 
 def _light(members: Path, config_dir: str | None) -> str:
@@ -687,17 +840,22 @@ def _seats(config_dir: str | None) -> list[Path]:
     return [home / ".claude", *[s for s in found if (s / "projects").is_dir() and _real(str(s)) != _real(str(_dir()))]]
 
 
-def _shut_samples(conf: dict, here: str, allow: list[str], listed: bool, env_path: str = "") -> list[str]:
+def _shut_samples(conf: dict, here: str, allow: list[str], listed: bool, env_path: str = "", engine: str = "claude", config_dir: str | None = None) -> list[str]:
     """실제로 열어 볼 것 — 닫혀 있어야 하는 폴더들. 자기 것 · 표에 적힌 것이 들어 있는 폴더도 목록은 닫혀 있어야 한다."""
     closed, opened, _, shared = _plan(conf["private"], here, allow, listed)
     found = [f for f in closed if f != here]
     if conf["wide"]:
-        opened = [*opened, *_wide(here, env_path)[1]]
+        opened = [*opened, *_wide(here, env_path, conf["strict"])[1]]
+        if conf["strict"]:
+            opened += [p for row in _strict_open(engine, env_path, config_dir) for p in row]
         home = _real(str(Path.home()))
         try:
             names = sorted(os.listdir(home))
             found += [f"{home}/{n}" for n in names if n[0] != "." and n != "Library" and os.path.isdir(f"{home}/{n}")]
-            found += [f"{home}/{n}" for n in names if n[0] == "." and (_member_space() or not hidden_open(n))
+            if conf["strict"]:
+                found += [f"{home}/{n}" for n in names if n[0] == "." and os.path.isdir(f"{home}/{n}")]
+                found += [f"{home}/Library/{n}" for n in ("Keychains", "Application Support", "Cookies", "Logs") if os.path.isdir(f"{home}/Library/{n}")]
+            found += [f"{home}/{n}" for n in names if n[0] == "." and (_member_space() or not hidden_open(n, conf["strict"], config_dir))
                       and os.path.isfile(f"{home}/{n}") and not os.path.islink(f"{home}/{n}")]
         except OSError:
             pass
@@ -719,10 +877,14 @@ def _verify(path: Path, text: str, folders: list[str], ports: list[int] = ()) ->
     ok = subprocess.run([SANDBOX_EXEC, "-f", str(path), "/usr/bin/true"], capture_output=True, text=True, timeout=30)
     if ok.returncode != 0:
         raise ReadGuardError(f"읽기 막이가 서지 않습니다 ({ok.stderr.strip()[:120]})")
-    for f in folders:
-        r = subprocess.run([SANDBOX_EXEC, "-f", str(path), "/bin/ls", f], capture_output=True, timeout=30)
-        if r.returncode == 0:
-            raise ReadGuardError(f"막은 자리가 아직 열립니다 ({os.path.basename(f)})")
+    # 막이를 한 번만 세우고 그 안에서 차례로 연다 — 자리마다 새로 세우면 넓게 막은 맥에서 20초가 넘게 걸렸다(2027-01-01 실측)
+    look = 'echo start; for f; do /bin/ls "$f" >/dev/null 2>&1 && printf "open %s\\n" "${f##*/}"; done; echo end'
+    r = subprocess.run([SANDBOX_EXEC, "-f", str(path), "/bin/sh", "-c", look, "sh", *folders], capture_output=True, text=True, errors="replace", timeout=120)
+    said = r.stdout.splitlines()
+    if said[:1] != ["start"] or said[-1:] != ["end"]:
+        raise ReadGuardError("막은 자리가 정말 닫혔는지 확인하지 못했습니다")
+    if len(said) > 2:
+        raise ReadGuardError(f"막은 자리가 아직 열립니다 ({said[1][5:]})")
     for port in ports:
         if subprocess.run([SANDBOX_EXEC, "-f", str(path), "/usr/bin/nc", "-z", "-w", "2", "127.0.0.1", str(port)], capture_output=True, timeout=30).returncode == 0:
             raise ReadGuardError(f"막은 포트가 아직 열립니다 ({port})")
@@ -775,14 +937,16 @@ def prepare(project: str, cwd: str, config_dir: str | None = None, cmd: list = (
     if gone:
         raise ReadGuardError(f"막기로 한 폴더나 파일이 그 자리에 없습니다 ({', '.join(gone)[:120]})")
     env_path = os.environ.get("PATH", "") if env_path is None else env_path
-    needs = [_real(p) for p in (str(_key_file(project)), *[str(v) for flag, v in zip(cmd, cmd[1:]) if flag in NEEDS and str(v).startswith("/")])]
+    shim = [str(_shim(config_dir))] if conf["strict"] or _member_space() else []
+    shim += [str(_rules_dir() / "shell/.zprofile")] if conf["strict"] and not _member_space() else []
+    needs = [_real(p) for p in (str(_key_file(project)), *shim, *[str(v) for flag, v in zip(cmd, cmd[1:]) if flag in NEEDS and str(v).startswith("/")])]
     ports = _shut_ports(project, conf, cdp)
     # 적어 둔 자리가 바로가기로 바뀌었으면 버린다 — 따라가면 그 방이 고른 아무 파일이나 열린다
     needs += [p for p in _room_files().get(project, []) if os.path.isfile(p) and os.path.realpath(p) == p]
     engine = os.path.basename(str(cmd[0])).split(".")[0] if cmd else "claude"
     text = profile(private, here, config_dir, allow, listed, conf["wide"], env_path, needs, engine,
-                   _option(cmd, "--resume", "--session-id"), [p for _, p in table], ports, project, read_only(conf, project))
-    return _write_rules(_file_name(project), text, _shut_samples({**conf, "private": private}, here, allow, listed, env_path), ports)
+                   _option(cmd, "--resume", "--session-id"), [p for _, p in table], ports, project, read_only(conf, project), conf["strict"])
+    return _write_rules(_file_name(project), text, _shut_samples({**conf, "private": private}, here, allow, listed, env_path, engine, config_dir), ports)
 
 
 LIGHT = "_light"   # 가벼운 막이의 규칙 파일 이름 — 방 이름은 밑줄로 시작하지 않는다
@@ -812,6 +976,56 @@ def _write_rules(name: str, text: str, shut: list[str], ports: list[int] = ()) -
     return str(path)
 
 
+# 비밀값까지 닫은 방에 남기는 환경변수 — 프로그램이 도는 데 필요한 것만. 모르는 이름은 준 적 없는 것으로 친다(나중에 늘어난 비밀값도 저절로 빠진다)
+PLAIN_ENV = re.compile(
+    r"^(HOME|PATH|TMPDIR|SHELL|USER|LOGNAME|LANG|LC_\w+|TZ|TERM\w*|COLORTERM|PWD|OLDPWD|SHLVL|EDITOR|PAGER|XPC_\w+|__CF\w+|OSLogRateLimit|COREPACK_\w+|HOMEBREW_\w+|"
+    r"(HTTPS?|ALL|NO)_PROXY|(CLAUDE|ANTHROPIC|AGENT_BROWSER|PV|DISABLE|BASH|MCP|NVM|NODE|PYTHON)_\w+|CLAUDECODE|ENABLE_CLAUDEAI_MCP_SERVERS|MAX_\w+_TOKENS|API_TIMEOUT_MS|"
+    r"ZDOTDIR|MAC_CHROMIUM_TMPDIR|BUN_INSTALL|JAVA_HOME|ANDROID_HOME|CODEX_HOME|PLAYWRIGHT_BROWSERS_PATH)$", re.I)
+ENGINE_ENV = {"codex": {"OPENAI_API_KEY", "CODEX_API_KEY"}, "gemini": {"GEMINI_API_KEY", "GOOGLE_API_KEY"}}   # 그 엔진의 로그인
+
+
+def _secret_row(project: str) -> set[str]:
+    """이 방에 주기로 적어 둔 비밀값의 이름."""
+    conf = load()
+    table = conf["secrets"] if conf else {}
+    return {n for r in ("*", project, *_upper_rooms(project)) for n in table.get(r, [])} if table else set()
+
+
+def _synced_names() -> set[str]:
+    """웹에서 내려온 연동 비밀값의 이름들(값은 읽지 않는다)."""
+    from daemon.globals import SECRETS_ENV_PATH
+    try:
+        return {line.split("=", 1)[0].strip() for line in Path(SECRETS_ENV_PATH).read_text(encoding="utf-8").splitlines() if "=" in line}
+    except OSError:
+        return set()
+
+
+def _drop_secrets(env: dict, project: str, engine: str) -> None:
+    given = _secret_row(project)
+    if "*" in given:
+        return
+    given |= ENGINE_ENV.get(engine, set())
+    synced = _synced_names()
+    for name in [n for n in env if n not in given and (n in synced or not PLAIN_ENV.match(n))]:
+        del env[name]
+
+
+def _shim(config_dir: str | None) -> Path:
+    """막힌 방의 클로드가 키체인 도구 대신 부르는 작은 프로그램의 자리."""
+    from daemon import keychain_gate
+    return keychain_gate.shim_path(_rules_dir(), config_dir)
+
+
+def _shell_start(folder: Path) -> str:
+    """막이 안의 셸이 켜질 때 읽는 파일을 두는 자리."""
+    want = 'export PATH="$PV_SPACE_PATH"\n'
+    start = folder / ".zprofile"
+    if not start.is_file() or start.read_text(encoding="utf-8") != want:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        start.write_text(want, encoding="utf-8")
+    return str(folder)
+
+
 def wrap(cmd: list, project: str, cwd: str, env: dict | None = None) -> list:
     """이 방에 막이가 필요하면 sandbox-exec 로 감싼 명령, 아니면 받은 그대로. 막이가 필요한데 못 세우면 예외."""
     if guarded(project) and os.path.basename(str(cmd[0])).split(".")[0] == "claude" and not _option(cmd, "--resume", "--session-id"):
@@ -821,11 +1035,18 @@ def wrap(cmd: list, project: str, cwd: str, env: dict | None = None) -> list:
     if rules is None:
         return cmd
     light = os.path.basename(rules).startswith(LIGHT + ".")
+    tight = not light and load()["strict"]
+    gate = not light and (tight or _member_space())
+    if tight and env is None:
+        raise ReadGuardError("이 방에 줄 환경변수가 정해지지 않았습니다")   # 안 넘기면 데몬의 비밀값이 통째로 따라간다
     try:
         key = {} if light else _write_key(project, load())
         if not light:
             os.makedirs(SOCKETS, mode=0o700, exist_ok=True)
             os.makedirs(socket_dir(project), mode=0o700, exist_ok=True)
+        if gate:
+            from daemon import keychain_gate
+            keychain_gate.serve((env or {}).get("CLAUDE_CONFIG_DIR"), _shim((env or {}).get("CLAUDE_CONFIG_DIR")))
     except OSError as e:
         raise ReadGuardError(f"이 방의 열쇠를 쓰지 못했습니다 ({e})") from e
     # 실행 파일이 없거나 덜 깔렸으면 Popen 과 같은 오류를 낸다 — 업데이터가 CLI 를 바꾸는 동안의 재시도
@@ -835,6 +1056,11 @@ def wrap(cmd: list, project: str, cwd: str, env: dict | None = None) -> list:
     if code:
         raise OSError(code, os.strerror(code), cmd[0])
     if env is not None:
+        if tight:
+            _drop_secrets(env, project, os.path.basename(str(cmd[0])).split(".")[0])
+        first = f"{_shim(env.get('CLAUDE_CONFIG_DIR')).parent}:"
+        if gate and not env.get("PATH", "").startswith(first):
+            env["PATH"] = first + env.get("PATH", "")
         if _member_space():
             # 개인 공간의 열쇠는 그 사람 계정 전체를 연다 — 환경변수는 같은 맥의 다른 프로그램이 읽을 수 있어 파일(0600 · 회사에는 닫힘)로만 준다
             env.pop("PV_API_KEY", None)
@@ -842,12 +1068,12 @@ def wrap(cmd: list, project: str, cwd: str, env: dict | None = None) -> list:
             os.makedirs(_dir() / "tmp", mode=0o700, exist_ok=True)
             # 크롬은 TMPDIR 를 보지 않고 맥의 사용자 임시 폴더(회사와 같이 쓰는 곳 — 닫혀 있다)를 쓴다. 크롬이 따로 보는 이름으로 알려 준다
             # 로그인 셸은 맥의 기본 PATH 를 앞에 끼워 넣고, 그것을 되돌리는 홈의 시작 파일은 닫혀 있다 — 그대로면 python3 가 라이브러리 없는 맥의 것이 된다
-            os.makedirs(_dir() / "shell", mode=0o700, exist_ok=True)
-            (_dir() / "shell/.zprofile").write_text('export PATH="$PV_SPACE_PATH"\n', encoding="utf-8")
-            env["ZDOTDIR"], env["PV_SPACE_PATH"] = str(_dir() / "shell"), env.get("PATH", "")
+            env["ZDOTDIR"], env["PV_SPACE_PATH"] = _shell_start(_dir() / "shell"), env.get("PATH", "")
             env["TMPDIR"] = env["CLAUDE_CODE_TMPDIR"] = env["MAC_CHROMIUM_TMPDIR"] = str(_dir() / "tmp")
         elif not light:
             env["PV_API_KEY"], env["PV_API_URL"] = key["api_key"], key["api_url"]
+            if tight:   # 홈의 셸 시작 파일은 닫혀 있다 — 개인 공간과 같은 까닭으로 PATH 를 되돌려 준다
+                env["ZDOTDIR"], env["PV_SPACE_PATH"] = _shell_start(_rules_dir() / "shell"), env.get("PATH", "")
         if not light:
             env["AGENT_BROWSER_SOCKET_DIR"] = env["AGENT_BROWSER_SCREENSHOT_DIR"] = socket_dir(project)
         # 크롬은 막이 안에서 자기 샌드박스를 또 세우지 못해 화면이 뜨지 않는다 — 그 방에서 띄우는 브라우저만 자기 것을 끈다

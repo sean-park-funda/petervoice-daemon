@@ -174,10 +174,13 @@ def build_agent_roster() -> str:
         return cached or ""
 
 
-def apply_roster_placeholder(text: str) -> str:
+def apply_roster_placeholder(text: str, room: str = "") -> str:
     """프롬프트 안의 {담당자 명부} 를 실시간 명부로 치환. 플레이스홀더가 없으면 그대로 반환."""
     if not text or ROSTER_PLACEHOLDER not in text:
         return text
+    from daemon import read_guard
+    if room and not read_guard.sees_company(room):   # 명부에는 회사의 모든 방이 적힌다
+        return text.replace(ROSTER_PLACEHOLDER, "## 담당자 명부\n(이 방에서는 볼 수 없다)")
     roster = build_agent_roster()
     if not roster:
         roster = "## 담당자 명부\n(조회 실패 — `GET $API_URL/api/projects` 와 `GET $API_URL/api/branches?all_active=1` 로 직접 확인할 것)"

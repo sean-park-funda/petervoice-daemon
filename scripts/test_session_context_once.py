@@ -46,7 +46,7 @@ cr.fetch_prompt_from_supabase = lambda name, **kw: f"<{name}>"
 cr.get_prompt_file = lambda project: None
 cr._load_wiki_index = lambda project: "WIKI"
 cr.build_connected_services_note = lambda: ""
-cr.apply_roster_placeholder = lambda text: text
+cr.apply_roster_placeholder = lambda text, room="": text
 cr.get_session_id = lambda project, task="default": state["sid"]
 cr._build_session_context_prompt = fake_memo
 

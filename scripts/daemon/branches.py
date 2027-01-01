@@ -238,7 +238,9 @@ def build_branch_prompt(branch: dict) -> str:
     system_prompt_pv = fetch_prompt_from_supabase("_petervoice_system", user_id_override=0) or ""
 
     # Layer 2: Common prompt
-    common_prompt = fetch_prompt_from_supabase("_common") or ""
+    from daemon import read_guard
+    room = f"branch:{branch.get('id')}"
+    common_prompt = read_guard.guest_common(room, fetch_prompt_from_supabase("_common") or "")
     if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
         secret_keys = []
         if SECRETS_ENV_PATH.exists():
@@ -298,7 +300,7 @@ def build_branch_prompt(branch: dict) -> str:
         from daemon.kanban import build_kanban_prompt
         kanban_combined = build_kanban_prompt(kanban_card_full)
         combined = "\n\n".join(p for p in [system_prompt_pv, kanban_combined, lead_patch, relay_guide, conversation_hint, heartbeat_hint, board_hint] if p)
-        return apply_roster_placeholder(combined)
+        return apply_roster_placeholder(combined, room)
     else:
         # 순수 브랜치 → 간결한 브랜치 규칙
         branch_num = branch.get("branch_number", branch.get("id"))
@@ -352,9 +354,9 @@ curl -X DELETE "$API_URL/api/branches/{branch_id}" -H "X-Api-Key: $API_KEY"
 ```
 동의가 없으면 그대로 둔다. 삭제 후에는 이 세션에 더 응답할 수 없으므로 삭제 직전 메시지가 마지막 보고여야 한다.
 """
-        connected_services = build_connected_services_note()
+        connected_services = build_connected_services_note() if read_guard.sees_company(room) else ""
         combined = "\n\n".join(p for p in [system_prompt_pv, common_prompt, connected_services, project_prompt, branch_prompt, branch_rules, lead_patch, relay_guide, conversation_hint, heartbeat_hint, board_hint] if p)
-        return apply_roster_placeholder(combined)
+        return apply_roster_placeholder(combined, room)
 
 
 def build_branch_context(branch: dict) -> str:
