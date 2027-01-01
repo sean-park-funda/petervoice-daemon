@@ -1029,7 +1029,8 @@ def _shell_start(folder: Path) -> str:
 def wrap(cmd: list, project: str, cwd: str, env: dict | None = None) -> list:
     """이 방에 막이가 필요하면 sandbox-exec 로 감싼 명령, 아니면 받은 그대로. 막이가 필요한데 못 세우면 예외."""
     if guarded(project) and os.path.basename(str(cmd[0])).split(".")[0] == "claude" and not _option(cmd, "--resume", "--session-id"):
-        cmd = [cmd[0], "--session-id", str(uuid.uuid4()), *cmd[1:]]   # 새 대화의 번호를 미리 정해야 그 기록만 열어 줄 수 있다
+        at = 2 if cmd[1:2] == ["-p"] else 1   # 「claude -p」 를 붙여 둔다 — 쉴 때 재시작하는 도구들이 그 글자로 도는 턴을 센다
+        cmd = [*cmd[:at], "--session-id", str(uuid.uuid4()), *cmd[at:]]   # 새 대화의 번호를 미리 정해야 그 기록만 열어 줄 수 있다
     rules = prepare(project, cwd, (env or {}).get("CLAUDE_CONFIG_DIR"), cmd, (env or os.environ).get("PATH", ""),
                     (env or {}).get("PV_CDP_PORT") or "")
     if rules is None:
