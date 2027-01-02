@@ -126,9 +126,14 @@ def _process_pending_resets():
     logger.info(f"[pending-reset] Processed {len(projects)} resets")
 
 
-def _save_session_summary(project: str, summary: str) -> bool:
+def _save_session_summary(project: str, summary: str, server: bool = False) -> bool:
     """Save session summary via API. 서버에 실제로 저장됐을 때만 True —
     저장이 안 됐는데 리셋하면 새 세션이 빈손(또는 그 앞 리셋의 낡은 메모)으로 열린다."""
+    if not server:
+        from daemon import owner_turn
+        kept = owner_turn.keep_memo(project, summary)
+        if kept is not None:
+            return kept
     api_key = config.get("api_key", "")
     if not api_key:
         return False
@@ -227,7 +232,10 @@ def _save_excerpt_memo(project: str, label: str, **compose_kw) -> str:
         logger.warning(f"{label} memo skipped for {project}: no recent conversation")
         return "empty"
     import urllib.parse
-    res = api_request(api_key, "GET", f"/api/bot/session-summary?project={urllib.parse.quote(project)}", timeout=5)
+    from daemon import owner_turn
+    own = owner_turn.own_memo(project)
+    res = ({"summary": own} if own is not None else
+           api_request(api_key, "GET", f"/api/bot/session-summary?project={urllib.parse.quote(project)}", timeout=5))
     if res is None:
         logger.warning(f"{label} memo skipped for {project}: could not read the stored memo (kept as is)")
         return "failed"
@@ -388,6 +396,14 @@ def save_session_context(project: str, retro: bool | None = None, out: dict | No
     switch_to=(앞 엔진, 새 엔진) 이면 엔진 전환 인계다(daemon/engine_handoff.py): 세션은 리셋되지 않고 남으므로 요약 지시의 첫 문장이 그렇게 바뀌고,
     메모 머리에 전환 사실을 적는다. 요약이 안 되면 「최근 대화 원본」 폴백을 쓰지 않고 False — 호출자가 발췌 메모(그 전 메모 층 보존)를 쓴다."""
     key = session_key(project)
+    from daemon import owner_turn
+    which = owner_turn.side(project)
+    if which == owner_turn.ROOM:   # 초대받은 사람 쪽 세션 — 요약을 만들지 않고 비워도 된다(새 세션은 채팅 발췌로 열린다)
+        if out is not None:
+            out["kind"] = "summary"
+        return True
+    if which:
+        retro = False   # 회고는 방의 문서(플레이북)에 적힌다 — 초대받은 사람도 본다
     with _summary_inflight_lock:
         if key in _summary_inflight:
             logger.info(f"Session summary already running for {project} — skipped")
@@ -923,7 +939,10 @@ def memo_view(memo: str, taper: dict | None) -> str:
 
 def _build_session_context_prompt(project: str) -> str:
     """Build a session context prompt from saved summary."""
-    summary = _fetch_session_summary(project)
+    from daemon import owner_turn
+    summary = owner_turn.memo_for(project)   # 초대받은 사람 쪽 턴에는 주인 쪽 세션이 쓴 메모를 주지 않는다
+    if summary is None:
+        summary = _fetch_session_summary(project)
     if not summary or len(summary.strip()) < 20:
         return ""
     try:

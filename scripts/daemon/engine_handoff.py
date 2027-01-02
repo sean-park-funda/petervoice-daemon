@@ -269,7 +269,7 @@ def format_gap_block(prev: str, engine: str, project: str, rows: list, quiet: in
     """돌아온 엔진의 세션에 붙이는 「떠나 있던 구간」 안내 — 순수 함수. 이번 유저 메시지 앞에 그대로 붙는다."""
     lines = []
     for r in rows:
-        text = r["text"]
+        text = r["text"].replace(BLOCK_CLOSE, "(안내 끝 표시)")   # 대화 속 글이 안내를 닫고 이번 메시지인 척하지 못하게
         if len(text) > max_chars:
             text = text[:max_chars] + f" …[잘림: 원문 {len(text):,}자 중 앞 {max_chars:,}자만 표시]"
         lines.append(f"[{'유저' if r['type'] == 'user' else '다른 엔진의 답변'}] {text}")

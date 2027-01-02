@@ -33,7 +33,7 @@ from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DE
                              BOOT_GRACE_UPTIME_SEC_DEFAULT, body_text, is_automatic, is_live_auto, is_live_base,
                              merge_messages)
 from daemon import live_turns
-from daemon import engine_handoff
+from daemon import engine_handoff, owner_turn
 from daemon import scout
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
@@ -266,6 +266,8 @@ class Worker(threading.Thread):
             read_guard.note_files(project, _ephemeral_paths if _company_member or _guest else downloaded_paths, get_project_dir(project), _company_member or _guest)
             if read_guard.guarded(project):
                 read_guard.prepare(project, get_project_dir(project))
+            # 주인이 직접 쓴 글의 턴은 막이 없이 도는 방이면, 세션부터 그쪽 것으로 바꿔 놓는다(/reset · /status 도 글쓴이 쪽 세션을 본다)
+            _side = owner_turn.take_side(project, msg)
         except (read_guard.ReadGuardError, OSError) as e:
             logger.error(f"[read-guard] turn refused in {project}: {e}")
             self.reply(f"개인정보 폴더를 막지 못해 비서를 돌리지 않았습니다. 관리자에게 알려 주세요.\n({e})", reply_to=[msg_id], project=project)
@@ -574,6 +576,8 @@ class Worker(threading.Thread):
             except Exception as e:  # noqa: BLE001 — 인계 준비가 실패해도 턴은 돈다
                 logger.error(f"[{self.bot_name}] engine handoff prepare failed for {project}: {e}", exc_info=True)
                 _handoff = None
+            if _side and _engine == "claude":
+                prompt_text = owner_turn.catch_up(project, msg) + prompt_text
             _turn_started = time.time()
 
         g.turn_tl.msg_id = msg_id if type(msg_id) is int else None   # 이 턴의 사용량이 누구의 글에서 나왔는지 서버가 찾는다
@@ -589,9 +593,10 @@ class Worker(threading.Thread):
         else:
             # 한 턴에 시각이 다른 발화가 여러 개 나올 수 있다(백그라운드 작업 완료로 턴 재개).
             # 각 발화를 따로 받아 개별 메시지로 보내면 각자의 타임스탬프가 찍힌다.
-            response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments,
-                                                              live_out=_live_out,
-                                                              live_base_auto=is_live_base(msg) and not is_timeout_followup)
+            with owner_turn.running(project, _side):
+                response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments,
+                                                                  live_out=_live_out,
+                                                                  live_base_auto=is_live_base(msg) and not is_timeout_followup)
 
         # 실행 중에 넣은 메시지 정리 — 읽힌 것은 이 턴이 소비했다(답의 reply_to 에 넣고 디스크 큐에서 뺀다).
         # 유저가 지워 CLI 대기열에서 거둔 통(cancelled)은 어느 쪽도 아니다 — 사람 글은 러너가 이미 정리했고(디스크 · 서버),
@@ -624,6 +629,8 @@ class Worker(threading.Thread):
                 engine_handoff.commit(_handoff, _turn_started, ok=not engine_handoff.turn_failed(response, timed_out))
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[{self.bot_name}] engine handoff commit failed for {project}: {e}")
+        if _engine == "claude" and not _is_team:
+            owner_turn.done(project, _side, ok=not engine_handoff.turn_failed(response, timed_out))
 
         for _lid in _live_read_ids:
             dequeue_message(_lid)
@@ -708,6 +715,7 @@ class Worker(threading.Thread):
                 "id": f"timeout_followup_{msg_id}",
                 "text": "타임아웃이 발생했습니다. 이전 작업이 어디까지 진행됐는지 확인하고 보고해주세요.",
                 "project": project,
+                "metadata": {owner_turn.MARK: True} if _side == owner_turn.OWNER else None,   # 주인의 글을 잇는 턴이다
                 "_is_timeout_followup": True,
             }
             try:
@@ -801,6 +809,8 @@ class Worker(threading.Thread):
         elif member_gate.is_guest(m, project):
             if member_gate.guest_notice(text) or not getattr(live, "guarded", False):
                 return False   # 막힌 명령은 평소 경로가 안내하고, 막이를 켜기 전부터 돌던 턴에는 넣지 않는다
+        if not owner_turn.may_join(m, project, bool(getattr(live, "guarded", False))):
+            return False   # 주인의 글은 막이 없는 턴에서, 그 밖의 글은 막힌 턴에서 — 자기 쪽 턴을 기다린다
         files = m.get("files", [])
         if files and getattr(live, "guarded", False):
             return False   # 돌고 있는 턴의 막이는 이 첨부를 모른다 — 다음 턴에서 연다
@@ -810,8 +820,10 @@ class Worker(threading.Thread):
         body = _with_file_lines(with_sender(m, _with_reply_context(m, text)), paths)
         # 같은 담당에 줄 서 있던 릴레이 · 알림은 같이 태운다 — 사람 글과 섞어서 보게 (하트비트는 줄에 남는다)
         # 이미 처리한 메시지가 폴에 다시 잡힌 것(좀비)은 태우지 않는다 — 줄에 남아 평소 경로가 처리완료를 다시 적는다
+        # 막이 없이 도는 주인의 턴에는 자동 메시지를 태우지 않는다(그 줄의 것은 누구의 글도 아니라 may_join 이 막힌 턴에만 넣으라고 한다)
         riders = self._dispatcher.take_waiting_auto(
-            project, accept=lambda m: bool(m.get("_live_requeue")) or m.get("id") not in processed_ids)
+            project, accept=lambda m: bool(m.get("_live_requeue")) or m.get("id") not in processed_ids
+        ) if owner_turn.may_join({}, project, bool(getattr(live, "guarded", False))) else []
         uid = None
         try:
             rider_text = ""
@@ -887,7 +899,7 @@ class Worker(threading.Thread):
             return 0
         limit, window = live_turns.auto_limits(config)
         room = live.auto_room(limit, window)
-        if room <= 0:
+        if room <= 0 or not owner_turn.may_join({}, project, bool(getattr(live, "guarded", False))):
             return 0
 
         def _fresh(m: dict) -> bool:
