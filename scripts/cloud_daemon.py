@@ -70,19 +70,35 @@ _URL_RE = re.compile(r"https?://[^\s\x00-\x1f\"']+")
 # 로그인 트리거 — 공백·대소문자·문장부호를 무시하고 매칭 (daemon/relogin.py 와 동일 세트).
 # cloud_daemon 은 독립 실행이라 daemon 패키지를 import 하지 않으므로 여기에 사본을 둔다.
 _LOGIN_TRIGGERS = {
-    "재로그인", "리로그인", "로그인", "relogin", "login", "/relogin", "/login",
-    "클로드로그인", "클로드재로그인", "클로드연결", "클로드계정연결", "계정연결", "연결",
-    "클로드로그인해줘", "로그인해줘", "재로그인해줘", "로그인하기", "클로드인증", "인증",
+    "재로그인", "리로그인", "relogin", "/relogin", "/login",
+    "클로드로그인", "클로드재로그인", "클로드연결", "클로드계정연결",
+    "클로드로그인해줘", "재로그인해줘", "클로드인증",
     "claude로그인", "claudelogin",
 }
+# 클로드를 가리키는지 알 수 없는 말 — 연결된 유저에게는 평소 대화다(다른 사이트의 로그인 이야기일 수 있다, 2026-12-30 실례).
+# 아직 연결 전이거나, 로그인 링크를 보낸 뒤거나, 방금 「만료됐어요」 를 받은 유저에게만 로그인 요청으로 읽는다.
+_VAGUE_LOGIN_WORDS = {"로그인", "login", "로그인해줘", "로그인하기", "연결", "계정연결", "인증"}
+_auth_dead_users: set[int] = set()   # 마지막 턴이 인증 만료로 끝난 유저 — 로그인하거나 턴이 정상으로 돌면 빠진다
+
+
+def _login_word(text: str) -> str:
+    return re.sub("[\\s\u200b]+", "", text or "").strip().lower().rstrip(".!?~,")
 
 
 def is_login_trigger(text: str) -> bool:
-    """유저 입력이 클로드 로그인 시작 요청인지. 공백/대소문자/끝문장부호 무시."""
-    if not text:
-        return False
-    s = re.sub(r"[\s​]+", "", text).strip().lower().rstrip(".!?~,")
-    return s in _LOGIN_TRIGGERS
+    """유저 입력이 분명한 클로드 로그인 시작 요청인지. 공백/대소문자/끝문장부호 무시."""
+    return _login_word(text) in _LOGIN_TRIGGERS
+
+
+def is_vague_login_word(text: str) -> bool:
+    """「로그인」「연결」「인증」처럼 클로드 이야기인지 알 수 없는 한 단어인지."""
+    return _login_word(text) in _VAGUE_LOGIN_WORDS
+
+
+def with_login_hint(text: str) -> str:
+    """애매한 말을 비서에게 넘길 때 붙이는 안내 (daemon/relogin.py 와 같은 문안)."""
+    return (f"{text}\n\n(시스템 안내: 앞 대화의 맥락대로 답하세요. "
+            "유저가 클로드 계정을 바꾸거나 다시 연결하려는 뜻일 때만 「클로드 로그인」 이라고 입력하면 링크가 온다고 알려 주세요.)")
 
 
 NEED_LOGIN_MESSAGE = (
@@ -2745,6 +2761,7 @@ class CloudWorker:
                 login_sessions.pop(user_id, None)
             if ok:
                 clear_user_cooldown(user_id, "재로그인")   # 새 계정의 한도는 별개
+                _auth_dead_users.discard(user_id)
                 self.reply(api_key,
                            "✅ 클로드 계정이 연결됐어요! 이제 뭐든 시켜보세요.",
                            [msg_id], project)
@@ -2757,7 +2774,8 @@ class CloudWorker:
                            [msg_id], project)
             return
 
-        if is_login_trigger(text):
+        vague_login = is_vague_login_word(text)
+        if is_login_trigger(text) or (vague_login and (session or user_id in _auth_dead_users or not connected())):
             self.reply(api_key, "클로드 로그인을 시작할게요. 잠시만요...", [msg_id], project)
             new_session = LoginSession(user_id)
             with login_lock:
@@ -2842,7 +2860,7 @@ class CloudWorker:
         if not text and not attachments:
             return  # 빈 메시지 — 빈 프롬프트로 claude 를 부르면 exit 1 로 죽는다
         text = expand_checkup_trigger(text) or text   # 검진 키워드는 고정 지시로 (2026-10-07)
-        prompt = with_attachments(with_sender(msg, text), attachments)
+        prompt = with_attachments(with_sender(msg, with_login_hint(text) if vague_login else text), attachments)
         # 진행 표시("생각 중...") — 웹은 is_working + active_project 로 판단한다.
         # 이걸 안 보내면 응답이 나올 때까지 화면이 조용해서 멈춘 것처럼 보인다.
         self.set_working(api_key, True, project, text[:80] or "첨부 파일 확인", msg_id)
@@ -2853,9 +2871,11 @@ class CloudWorker:
         collect_usage_after_turn(user_id, api_key)  # 컨테이너가 살아있는 동안 사용량 갱신
         # 턴 소비 기록 — 실제로 실행된 경우만 (auth 실패·계정 한도(limited)는 미소비)
         if status in ("ok", "heavy_mem", "heavy_time"):
+            _auth_dead_users.discard(user_id)
             record_turn(user_id)
             self.maybe_warn_quota(api_key, user_id, project, msg_id)
         if status == "auth":
+            _auth_dead_users.add(user_id)   # 다음 「로그인」 한 단어는 로그인 요청이다
             self.reply(api_key,
                        "클로드 로그인이 만료됐어요. `클로드 로그인` 이라고 입력해 다시 연결해주세요.",
                        [msg_id], project)

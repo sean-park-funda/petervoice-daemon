@@ -44,11 +44,29 @@ check("metadata 가 글자여도 죽지 않음", not mg.is_company_member({"meta
 check("외부 relay 는 아님", not mg.is_company_member({**MEMBER, "subtype": "external"}))
 
 # ── 막는 명령
-for t in ("클로드 로그인", "재로그인", "로그인", "/restart", "/restart 해줘", "/restart해줘", "/reset", "/새세션", "/status", "/prompt",
+for t in ("클로드 로그인", "재로그인", "/restart", "/restart 해줘", "/restart해줘", "/reset", "/새세션", "/status", "/prompt",
           "/advisor opus", "/do 정리해", "/task list", "/model opus", "/logout", "/Reset", " /clear", "[bp-apply]\nBP_IDS: x", "검진 시작"):
     check(f"막음: {t[:16]!r}", mg.blocked_notice(t) is not None)
-for t in ("정산서 정리해 주세요", "/gmail 보내줘", "/hwp 읽어줘", "로그인 화면이 안 떠요. 어떻게 하나요?", "/Users/ba/파일.csv 봐줘", "/domain 확인", "", "/"):
+for t in ("정산서 정리해 주세요", "/gmail 보내줘", "/hwp 읽어줘", "로그인", "로그인 화면이 안 떠요. 어떻게 하나요?", "/Users/ba/파일.csv 봐줘", "/domain 확인", "", "/"):
     check(f"통과: {t[:16]!r}", mg.blocked_notice(t) is None, str(mg.blocked_notice(t)))
+
+# ── 비밀값까지 닫은 방에 초대된 사람(기업용이 아닌 팀) — 막이 밖에서 도는 명령만 막는다
+_was, rg.strict = rg.strict, lambda room: room == "closed"
+check("초대된 사람: 닫은 방에서만", mg.is_guest(TEAM, "closed") and not mg.is_guest(TEAM, "open"))
+check("초대된 사람: 주인 · 외부 relay 는 아님", not mg.is_guest(OWNER, "closed") and not mg.is_guest({**OWNER, "from_user_id": 63}, "closed") and not mg.is_guest({**TEAM, "subtype": "external"}, "closed"))
+
+
+def _broken(room):
+    raise rg.ReadGuardError("x")
+
+
+rg.strict = _broken
+check("초대된 사람: 설정이 깨졌으면 막는 쪽", mg.is_guest(TEAM, "open") and not mg.is_guest(OWNER, "open"))
+rg.strict = _was
+for t in ("클로드 로그인", "재로그인", "/restart", "/restart해줘", "/do 정리해", "/manager run", "/advisor opus", "/logout", "/config", "[bp-apply]\nBP_IDS: x", "[bp-check]\nBP_IDS: x", "검진 시작"):
+    check(f"초대된 사람 막음: {t[:16]!r}", mg.guest_notice(t) in (mg.GUEST_NOTICE, mg.GUEST_LOGIN_NOTICE))
+for t in ("물그릇 도면 보여줘", "/reset", "/status", "/prompt", "/hwp 읽어줘", "로그인?", "로그인 화면이 안 떠요. 어떻게 하나요?", ""):
+    check(f"초대된 사람 통과: {t[:16]!r}", mg.guest_notice(t) is None, str(mg.guest_notice(t)))
 
 # ── 비서가 받는 글 머리
 check("직원 글에는 규칙 한 줄", with_sender(MEMBER, "안녕").startswith("[팀원 김현정 님이 보낸 메시지]\n(회사 직원입니다.") and with_sender(MEMBER, "안녕").endswith("\n안녕"))
@@ -179,10 +197,13 @@ with tempfile.TemporaryDirectory() as td:
     check("조회가 안 되면 전에 알던 윗방으로 본다", rg.guarded("branch:1800"))
     rg._lookup_uppers, _ = real_lookup, rg._uppers.clear()
     from daemon import branches as br, kanban as kb
-    tree = {1717: {"id": 1717, "parent_branch_id": 1712}, 1712: {"id": 1712, "parent_branch_id": None}}
-    br.fetch_branch, kb._fetch_kanban_card = lambda i: tree.get(int(i)), lambda i: {1: {"scope_branch_id": 1717}, 2: {"project_id": "ba-work"}}.get(i)
+    tree = {1717: {"id": 1717, "parent_branch_id": 1712, "project_id": "ba-work"}, 1712: {"id": 1712, "parent_branch_id": None, "project_id": "ba-work"}}
+    br.fetch_branch, kb._fetch_kanban_card = lambda i: tree.get(int(i)), lambda i: {1: {"scope_branch_id": 1717, "project_id": "ba-work"}, 2: {"project_id": "ba-work"},
+                                                                                   3: {"scope_branch_id": 99, "project_id": "ba-work"}}.get(i)
     check("윗방 찾기: 브랜치 · 카드 · 프로젝트", (rg._lookup_uppers("branch:1717"), rg._lookup_uppers("kanban:1"), rg._lookup_uppers("kanban:2"),
-          rg._lookup_uppers("ba-work"), rg._lookup_uppers("branch:5")) == (["branch:1712"], ["branch:1717", "branch:1712"], ["ba-work"], [], None))
+          rg._lookup_uppers("ba-work"), rg._lookup_uppers("branch:5"), rg._lookup_uppers("kanban:3"))
+          == (["branch:1712", "project:ba-work"], ["branch:1717", "branch:1712", "project:ba-work"], ["ba-work", "project:ba-work"], ["project:ba-work"], None,
+              ["branch:99", "project:ba-work"]))
     rg._lookup_uppers = lambda p: []
 
     if sys.platform == "darwin":

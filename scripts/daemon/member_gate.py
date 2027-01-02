@@ -36,6 +36,19 @@ def is_company_member(msg: dict) -> bool:
     return isinstance(meta, dict) and meta.get(ROLE_KEY) == "member" and msg.get("subtype") != "external"
 
 
+def is_guest(msg: dict, project: str) -> bool:
+    """비밀값까지 닫은 방(read_guard strict)에 주인 아닌 사람이 쓴 글인가 — 기업용이 아닌 팀은 sender_role 이 없어 글쓴이로 가린다.
+
+    막이는 비서만 가둔다. 데몬이 직접 처리하는 명령(로그인 · /restart · /do · BP 적용 …)은 막이 밖에서 돌기 때문에 따로 막는다."""
+    from daemon import read_guard
+    if msg.get("subtype") == "external" or msg.get("from_user_id") in (None, msg.get("user_id")):
+        return False
+    try:
+        return read_guard.strict(project)
+    except (read_guard.ReadGuardError, OSError):
+        return True
+
+
 def strict_files(msg: dict, project: str) -> bool:
     """이 글의 첨부를 공개된 주소에서만 받을 것인가 — 직원이 쓴 글이거나 직원이 들어와 있는 방. 내려받는 것은 막이 밖에서 도는 데몬이다."""
     from daemon import globals as g, read_guard
@@ -72,6 +85,19 @@ def own_space_notice(text: str) -> str | None:
     m = _CMD_RE.match(text.strip())
     name = m.group(1).lower() if m else ""
     return OWN_NOTICE if name in _OWN_BLOCKED or name.startswith(("restart", "manager", "rewriter", "advisor")) else None
+
+
+GUEST_LOGIN_NOTICE = "클로드 로그인은 이 방의 주인만 할 수 있습니다. 비서가 답하지 않으면 주인에게 알려 주세요."
+GUEST_NOTICE = "이 명령은 이 방의 주인만 쓸 수 있습니다. 필요하면 주인에게 부탁해 주세요."
+
+
+def guest_notice(text: str) -> str | None:
+    """초대된 사람에게 막힌 명령이면 돌려줄 안내. 막이 밖에서 도는 것만 막는다 — 이 방의 /reset · /status 는 그대로 된다."""
+    from daemon.checkup_trigger import is_checkup_trigger
+    notice = own_space_notice(text)
+    if notice is None and is_checkup_trigger(text):   # 검진은 이 계정의 30일 대화를 훑는다
+        notice = OWN_NOTICE
+    return GUEST_LOGIN_NOTICE if notice == LOGIN_NOTICE else GUEST_NOTICE if notice else None
 
 
 def blocked_notice(text: str) -> str | None:

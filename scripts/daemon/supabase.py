@@ -379,6 +379,8 @@ def _fetch_recent_conversation(project: str, limit: int = 10, max_chars: int = 5
         r = decrypt_message(r)
         role = "유저" if r.get("type") == "user" else "클로드"
         text = r.get("text", "").strip()
+        if r.get("type") == "user" and r.get("from_username") and text and not text.startswith("["):
+            text = f"({r['from_username']} 님) {text}"   # 계정 주인이 아닌 사람이 쓴 글
         if text and not text.startswith("🔧"):
             if len(text) > max_chars:
                 text = text[:max_chars] + f" …[잘림: 원문 {len(text):,}자 중 앞 {max_chars:,}자만 표시]"

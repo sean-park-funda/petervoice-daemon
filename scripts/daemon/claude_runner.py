@@ -235,7 +235,7 @@ def build_project_prompt(project: str) -> str:
     if is_demo:
         common_prompt = ""
     else:
-        common_prompt = fetch_prompt_from_supabase("_common") or ""
+        common_prompt = read_guard.guest_common(project, fetch_prompt_from_supabase("_common") or "")
         if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
             secret_keys = []
             if SECRETS_ENV_PATH.exists():
@@ -246,7 +246,7 @@ def build_project_prompt(project: str) -> str:
             common_prompt = common_prompt.replace("{동적으로 키 목록 삽입}", key_list)
 
     global_wiki = ""
-    if not is_demo and not g.MEMBER_SPACE:   # 회사 전 프로젝트의 색인이다 — 직원 개인 공간에는 넣지 않는다
+    if not is_demo and not g.MEMBER_SPACE and read_guard.sees_company(project):   # 회사 전 프로젝트의 색인이다 — 직원 개인 공간 · 비밀값까지 닫은 방에는 넣지 않는다
         global_wiki_path = Path.home() / ".claude-daemon" / "global-graph" / "wiki" / "index.md"
         if global_wiki_path.exists():
             try:
@@ -270,11 +270,11 @@ def build_project_prompt(project: str) -> str:
 
     wiki_index = _load_wiki_index(project)
 
-    connected_services = "" if is_demo else build_connected_services_note()
+    connected_services = "" if is_demo or not read_guard.sees_company(project) else build_connected_services_note()
 
     combined = "\n\n".join(p for p in [sys_prompt, system_prompt_pv, common_prompt, connected_services, prompt_content, global_wiki, wiki_index, session_context] if p)
     # 프롬프트에 {담당자 명부}가 있으면 실시간 프로젝트·브랜치 목록으로 치환
-    return apply_roster_placeholder(combined)
+    return apply_roster_placeholder(combined, project)
 
 
 def _switch_seat_and_retry(seat: str | None, limit_retry: int, project: str, api_key: str, stream_to_chat: bool,
@@ -1781,7 +1781,7 @@ def run_codex(prompt: str, project: str, _retry_count: int = 0) -> tuple[str, st
         task_desc = get_task_description(project, current_task)
         sys_prompt = build_system_prompt(project, current_task, task_desc)
         system_prompt_pv = fetch_prompt_from_supabase("_petervoice_system", user_id_override=0) or ""
-        common_prompt = fetch_prompt_from_supabase("_common") or ""
+        common_prompt = read_guard.guest_common(project, fetch_prompt_from_supabase("_common") or "")
         if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
             secret_keys = []
             if SECRETS_ENV_PATH.exists():
@@ -2230,7 +2230,7 @@ def _engine_prompts(project: str, ctx: dict, sid: str | None, prompt: str) -> tu
     task_desc = get_task_description(project, current_task)
     sys_prompt = build_system_prompt(project, current_task, task_desc)
     system_prompt_pv = fetch_prompt_from_supabase("_petervoice_system", user_id_override=0) or ""
-    common_prompt = fetch_prompt_from_supabase("_common") or ""
+    common_prompt = read_guard.guest_common(project, fetch_prompt_from_supabase("_common") or "")
     if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
         secret_keys = []
         if SECRETS_ENV_PATH.exists():

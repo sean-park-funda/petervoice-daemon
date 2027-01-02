@@ -33,7 +33,7 @@ from daemon.dispatch import (TurnDispatcher, turn_message_ids, BOOT_GRACE_SEC_DE
                              BOOT_GRACE_UPTIME_SEC_DEFAULT, body_text, is_automatic, is_live_auto, is_live_base,
                              merge_messages)
 from daemon import live_turns
-from daemon import engine_handoff
+from daemon import engine_handoff, owner_turn
 from daemon import scout
 from daemon.utils import resolve_files, cleanup_downloads, _split_text_chunks, _read_json, _write_json, with_sender
 from daemon.encryption import decrypt_message, get_encryptor
@@ -74,7 +74,8 @@ def _plain_chat_text(text: str) -> bool:
         return False
     from daemon import relogin, bp
     from daemon.checkup_trigger import is_checkup_trigger
-    if relogin.is_login_trigger(text) or (relogin.is_pending() and relogin.looks_like_code(text)):
+    if relogin.is_login_trigger(text) or (
+            relogin.is_pending() and (relogin.looks_like_code(text) or relogin.is_vague_login_word(text))):
         return False
     return not (bp.is_bp_task(text) or is_checkup_trigger(text))
 
@@ -248,9 +249,11 @@ class Worker(threading.Thread):
 
         # ── 기업용 회사의 직원이 보낸 글 (2026-12-28) — 데몬 명령은 관리자만, 방에는 읽기 막이 ──
         _company_member = member_gate.is_company_member(msg)
-        _notice = member_gate.own_space_notice(text) if g.MEMBER_SPACE else member_gate.blocked_notice(text) if _company_member else None
+        _guest = not _company_member and member_gate.is_guest(msg, project)   # 비밀값까지 닫은 방에 초대된 사람
+        _notice = (member_gate.own_space_notice(text) if g.MEMBER_SPACE else member_gate.blocked_notice(text) if _company_member
+                   else member_gate.guest_notice(text) if _guest else None)
         if _notice:
-            logger.info(f"[{self.bot_name}] company member {msg.get('from_user_id')} tried a daemon command in {project} — refused")
+            logger.info(f"[{self.bot_name}] {'invited user' if _guest else 'company member'} {msg.get('from_user_id')} tried a daemon command in {project} — refused")
             self.reply(_notice, reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
@@ -260,9 +263,11 @@ class Worker(threading.Thread):
             if _company_member and read_guard.note_member(project):
                 logger.info(f"[read-guard] {project} is guarded from now on (a company member wrote here)")
             # 직원 글에 적힌 local_path 는 이 방에 열어 주지 않는다 — 데몬이 방금 내려받은 것만
-            read_guard.note_files(project, _ephemeral_paths if _company_member else downloaded_paths, get_project_dir(project), _company_member)
+            read_guard.note_files(project, _ephemeral_paths if _company_member or _guest else downloaded_paths, get_project_dir(project), _company_member or _guest)
             if read_guard.guarded(project):
                 read_guard.prepare(project, get_project_dir(project))
+            # 주인이 직접 쓴 글의 턴은 막이 없이 도는 방이면, 세션부터 그쪽 것으로 바꿔 놓는다(/reset · /status 도 글쓴이 쪽 세션을 본다)
+            _side = owner_turn.take_side(project, msg)
         except (read_guard.ReadGuardError, OSError) as e:
             logger.error(f"[read-guard] turn refused in {project}: {e}")
             self.reply(f"개인정보 폴더를 막지 못해 비서를 돌리지 않았습니다. 관리자에게 알려 주세요.\n({e})", reply_to=[msg_id], project=project)
@@ -272,7 +277,7 @@ class Worker(threading.Thread):
         # ── Claude 재로그인 셀프서비스 (macOS) ──
         # (a) 재로그인 진행 중 + 유저가 코드를 붙여넣음 → Claude 로 보내지 않고 로그인 프로세스에 주입
         from daemon import relogin
-        if relogin.is_pending() and relogin.looks_like_code(text) and not _company_member:
+        if relogin.is_pending() and relogin.looks_like_code(text) and not _company_member and not _guest:
             res = relogin.submit_code(text)
             if res.get("ok"):
                 self.reply("코드를 확인하고 있어요...", reply_to=[msg_id], project=project)
@@ -286,8 +291,11 @@ class Worker(threading.Thread):
                     self.reply("재로그인 세션이 만료됐어요. '재로그인' 이라고 입력해 다시 시작해 주세요.", reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
-        # (b) 명시적 트리거: "재로그인"/"로그인"/"클로드 로그인" 등 (401 발생 전 선제 갱신용)
-        if relogin.is_login_trigger(text):
+        # (b) 명시적 트리거: "재로그인"/"클로드 로그인" 등 (401 발생 전 선제 갱신용). "로그인"·"연결"·"인증" 한 단어는
+        # 이 방에서 재로그인이 진행 중일 때만 여기로 오고, 아니면 아래에서 평소 대화로 간다 (relogin._VAGUE_LOGIN_WORDS)
+        _vague_login = relogin.is_vague_login_word(text)
+        if relogin.is_login_trigger(text) or (
+                _vague_login and relogin.in_progress(project) and not _company_member and not _guest):
             from daemon.claude_runner import resolve_account_config_dir
             from daemon.limits import account_policy
             _cd = resolve_account_config_dir(project)
@@ -298,10 +306,12 @@ class Worker(threading.Thread):
                 self.reply(relogin.terminal_login_notice(_pol, expired=False), reply_to=[msg_id], project=project)
                 dequeue_message(msg_id)
                 return
-            relogin.start(project, config_dir=_cd)
+            relogin.start(project, config_dir=_cd, expired=False)
             self.reply("클로드 로그인을 시작합니다. 잠시 후 안내 링크를 보내드릴게요...", reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
+        if _vague_login:
+            text = relogin.with_login_hint(text)
 
         # ── BP Runner: 설정>Best Practice의 [검사]/[적용] 지시 가로채기 ──
         # 일반 세션(유저별 프롬프트/모델)에 보내지 않고 표준화된 일회성 실행으로 처리.
@@ -387,7 +397,7 @@ class Worker(threading.Thread):
             current_task_name = get_current_task(project)
             task_desc = get_task_description(project, current_task_name)
             sys_prompt = build_system_prompt(project, current_task_name, task_desc)
-            common_prompt = fetch_prompt_from_supabase("_common") or ""
+            common_prompt = read_guard.guest_common(project, fetch_prompt_from_supabase("_common") or "")
             if common_prompt and "{동적으로 키 목록 삽입}" in common_prompt:
                 secret_keys = []
                 if SECRETS_ENV_PATH.exists():
@@ -566,6 +576,8 @@ class Worker(threading.Thread):
             except Exception as e:  # noqa: BLE001 — 인계 준비가 실패해도 턴은 돈다
                 logger.error(f"[{self.bot_name}] engine handoff prepare failed for {project}: {e}", exc_info=True)
                 _handoff = None
+            if _side and _engine == "claude":
+                prompt_text = owner_turn.catch_up(project, msg) + prompt_text
             _turn_started = time.time()
 
         g.turn_tl.msg_id = msg_id if type(msg_id) is int else None   # 이 턴의 사용량이 누구의 글에서 나왔는지 서버가 찾는다
@@ -581,9 +593,10 @@ class Worker(threading.Thread):
         else:
             # 한 턴에 시각이 다른 발화가 여러 개 나올 수 있다(백그라운드 작업 완료로 턴 재개).
             # 각 발화를 따로 받아 개별 메시지로 보내면 각자의 타임스탬프가 찍힌다.
-            response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments,
-                                                              live_out=_live_out,
-                                                              live_base_auto=is_live_base(msg) and not is_timeout_followup)
+            with owner_turn.running(project, _side):
+                response, sid, tool_lines, timed_out = run_claude(prompt_text, project, segments_out=_segments,
+                                                                  live_out=_live_out,
+                                                                  live_base_auto=is_live_base(msg) and not is_timeout_followup)
 
         # 실행 중에 넣은 메시지 정리 — 읽힌 것은 이 턴이 소비했다(답의 reply_to 에 넣고 디스크 큐에서 뺀다).
         # 유저가 지워 CLI 대기열에서 거둔 통(cancelled)은 어느 쪽도 아니다 — 사람 글은 러너가 이미 정리했고(디스크 · 서버),
@@ -616,6 +629,8 @@ class Worker(threading.Thread):
                 engine_handoff.commit(_handoff, _turn_started, ok=not engine_handoff.turn_failed(response, timed_out))
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[{self.bot_name}] engine handoff commit failed for {project}: {e}")
+        if _engine == "claude" and not _is_team:
+            owner_turn.done(project, _side, ok=not engine_handoff.turn_failed(response, timed_out))
 
         for _lid in _live_read_ids:
             dequeue_message(_lid)
@@ -700,6 +715,7 @@ class Worker(threading.Thread):
                 "id": f"timeout_followup_{msg_id}",
                 "text": "타임아웃이 발생했습니다. 이전 작업이 어디까지 진행됐는지 확인하고 보고해주세요.",
                 "project": project,
+                "metadata": {owner_turn.MARK: True} if _side == owner_turn.OWNER else None,   # 주인의 글을 잇는 턴이다
                 "_is_timeout_followup": True,
             }
             try:
@@ -790,6 +806,11 @@ class Worker(threading.Thread):
                 return False   # 평소 경로가 이유를 알린다
             if closed and not getattr(live, "guarded", False):
                 return False   # 막이 없이 돌고 있는 턴에 직원의 글을 넣지 않는다 — 다음 턴부터 막이 안에서 돈다
+        elif member_gate.is_guest(m, project):
+            if member_gate.guest_notice(text) or not getattr(live, "guarded", False):
+                return False   # 막힌 명령은 평소 경로가 안내하고, 막이를 켜기 전부터 돌던 턴에는 넣지 않는다
+        if not owner_turn.may_join(m, project, bool(getattr(live, "guarded", False))):
+            return False   # 주인의 글은 막이 없는 턴에서, 그 밖의 글은 막힌 턴에서 — 자기 쪽 턴을 기다린다
         files = m.get("files", [])
         if files and getattr(live, "guarded", False):
             return False   # 돌고 있는 턴의 막이는 이 첨부를 모른다 — 다음 턴에서 연다
@@ -799,8 +820,10 @@ class Worker(threading.Thread):
         body = _with_file_lines(with_sender(m, _with_reply_context(m, text)), paths)
         # 같은 담당에 줄 서 있던 릴레이 · 알림은 같이 태운다 — 사람 글과 섞어서 보게 (하트비트는 줄에 남는다)
         # 이미 처리한 메시지가 폴에 다시 잡힌 것(좀비)은 태우지 않는다 — 줄에 남아 평소 경로가 처리완료를 다시 적는다
+        # 막이 없이 도는 주인의 턴에는 자동 메시지를 태우지 않는다(그 줄의 것은 누구의 글도 아니라 may_join 이 막힌 턴에만 넣으라고 한다)
         riders = self._dispatcher.take_waiting_auto(
-            project, accept=lambda m: bool(m.get("_live_requeue")) or m.get("id") not in processed_ids)
+            project, accept=lambda m: bool(m.get("_live_requeue")) or m.get("id") not in processed_ids
+        ) if owner_turn.may_join({}, project, bool(getattr(live, "guarded", False))) else []
         uid = None
         try:
             rider_text = ""
@@ -876,7 +899,7 @@ class Worker(threading.Thread):
             return 0
         limit, window = live_turns.auto_limits(config)
         room = live.auto_room(limit, window)
-        if room <= 0:
+        if room <= 0 or not owner_turn.may_join({}, project, bool(getattr(live, "guarded", False))):
             return 0
 
         def _fresh(m: dict) -> bool:
