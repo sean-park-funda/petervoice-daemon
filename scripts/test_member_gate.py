@@ -44,10 +44,10 @@ check("metadata 가 글자여도 죽지 않음", not mg.is_company_member({"meta
 check("외부 relay 는 아님", not mg.is_company_member({**MEMBER, "subtype": "external"}))
 
 # ── 막는 명령
-for t in ("클로드 로그인", "재로그인", "로그인", "/restart", "/restart 해줘", "/restart해줘", "/reset", "/새세션", "/status", "/prompt",
+for t in ("클로드 로그인", "재로그인", "/restart", "/restart 해줘", "/restart해줘", "/reset", "/새세션", "/status", "/prompt",
           "/advisor opus", "/do 정리해", "/task list", "/model opus", "/logout", "/Reset", " /clear", "[bp-apply]\nBP_IDS: x", "검진 시작"):
     check(f"막음: {t[:16]!r}", mg.blocked_notice(t) is not None)
-for t in ("정산서 정리해 주세요", "/gmail 보내줘", "/hwp 읽어줘", "로그인 화면이 안 떠요. 어떻게 하나요?", "/Users/ba/파일.csv 봐줘", "/domain 확인", "", "/"):
+for t in ("정산서 정리해 주세요", "/gmail 보내줘", "/hwp 읽어줘", "로그인", "로그인 화면이 안 떠요. 어떻게 하나요?", "/Users/ba/파일.csv 봐줘", "/domain 확인", "", "/"):
     check(f"통과: {t[:16]!r}", mg.blocked_notice(t) is None, str(mg.blocked_notice(t)))
 
 # ── 비밀값까지 닫은 방에 초대된 사람(기업용이 아닌 팀) — 막이 밖에서 도는 명령만 막는다
@@ -65,7 +65,7 @@ check("초대된 사람: 설정이 깨졌으면 막는 쪽", mg.is_guest(TEAM, "
 rg.strict = _was
 for t in ("클로드 로그인", "재로그인", "/restart", "/restart해줘", "/do 정리해", "/manager run", "/advisor opus", "/logout", "/config", "[bp-apply]\nBP_IDS: x", "[bp-check]\nBP_IDS: x", "검진 시작"):
     check(f"초대된 사람 막음: {t[:16]!r}", mg.guest_notice(t) in (mg.GUEST_NOTICE, mg.GUEST_LOGIN_NOTICE))
-for t in ("물그릇 도면 보여줘", "/reset", "/status", "/prompt", "/hwp 읽어줘", "로그인 화면이 안 떠요. 어떻게 하나요?", ""):
+for t in ("물그릇 도면 보여줘", "/reset", "/status", "/prompt", "/hwp 읽어줘", "로그인?", "로그인 화면이 안 떠요. 어떻게 하나요?", ""):
     check(f"초대된 사람 통과: {t[:16]!r}", mg.guest_notice(t) is None, str(mg.guest_notice(t)))
 
 # ── 비서가 받는 글 머리

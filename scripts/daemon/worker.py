@@ -74,7 +74,8 @@ def _plain_chat_text(text: str) -> bool:
         return False
     from daemon import relogin, bp
     from daemon.checkup_trigger import is_checkup_trigger
-    if relogin.is_login_trigger(text) or (relogin.is_pending() and relogin.looks_like_code(text)):
+    if relogin.is_login_trigger(text) or (
+            relogin.is_pending() and (relogin.looks_like_code(text) or relogin.is_vague_login_word(text))):
         return False
     return not (bp.is_bp_task(text) or is_checkup_trigger(text))
 
@@ -288,8 +289,11 @@ class Worker(threading.Thread):
                     self.reply("재로그인 세션이 만료됐어요. '재로그인' 이라고 입력해 다시 시작해 주세요.", reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
-        # (b) 명시적 트리거: "재로그인"/"로그인"/"클로드 로그인" 등 (401 발생 전 선제 갱신용)
-        if relogin.is_login_trigger(text):
+        # (b) 명시적 트리거: "재로그인"/"클로드 로그인" 등 (401 발생 전 선제 갱신용). "로그인"·"연결"·"인증" 한 단어는
+        # 이 방에서 재로그인이 진행 중일 때만 여기로 오고, 아니면 아래에서 평소 대화로 간다 (relogin._VAGUE_LOGIN_WORDS)
+        _vague_login = relogin.is_vague_login_word(text)
+        if relogin.is_login_trigger(text) or (
+                _vague_login and relogin.in_progress(project) and not _company_member and not _guest):
             from daemon.claude_runner import resolve_account_config_dir
             from daemon.limits import account_policy
             _cd = resolve_account_config_dir(project)
@@ -300,10 +304,12 @@ class Worker(threading.Thread):
                 self.reply(relogin.terminal_login_notice(_pol, expired=False), reply_to=[msg_id], project=project)
                 dequeue_message(msg_id)
                 return
-            relogin.start(project, config_dir=_cd)
+            relogin.start(project, config_dir=_cd, expired=False)
             self.reply("클로드 로그인을 시작합니다. 잠시 후 안내 링크를 보내드릴게요...", reply_to=[msg_id], project=project)
             dequeue_message(msg_id)
             return
+        if _vague_login:
+            text = relogin.with_login_hint(text)
 
         # ── BP Runner: 설정>Best Practice의 [검사]/[적용] 지시 가로채기 ──
         # 일반 세션(유저별 프롬프트/모델)에 보내지 않고 표준화된 일회성 실행으로 처리.

@@ -145,23 +145,37 @@ def _trim_url(cand: str) -> str:
     return cand.rstrip(").,")
 
 
-# 로그인 트리거 — 공백·대소문자·문장부호를 무시하고 매칭 (처음 쓰는 유저가 "재로그인"을
-# 떠올리기 어려워 "로그인", "클로드 로그인", "클로드로그인" 등 자연스러운 표현을 모두 받는다)
+# 로그인 트리거 — 공백·대소문자·문장부호를 무시하고 매칭. 클로드를 가리키는 것이 분명한 말만 바로 링크를 띄운다.
 _LOGIN_TRIGGERS = {
-    "재로그인", "리로그인", "로그인", "relogin", "login", "/relogin", "/login",
-    "클로드로그인", "클로드재로그인", "클로드연결", "클로드계정연결", "계정연결", "연결",
-    "클로드로그인해줘", "로그인해줘", "재로그인해줘", "로그인하기", "클로드인증", "인증",
+    "재로그인", "리로그인", "relogin", "/relogin", "/login",
+    "클로드로그인", "클로드재로그인", "클로드연결", "클로드계정연결",
+    "클로드로그인해줘", "재로그인해줘", "클로드인증",
     "claude로그인", "claudelogin",
 }
+# 클로드를 가리키는지 알 수 없는 말 — 다른 사이트 이야기 중에도 나온다(2026-12-30 숨고 로그인 이야기 중 「로그인?」 에
+# 「인증이 만료되었습니다」 가 나가 그 유저는 피터보이스를 못 쓰는 줄 알았다). 평소 대화로 넘긴다:
+# 로그인이 정말 끝났으면 그 턴이 인증 오류로 끝나 링크가 나가고(claude_runner._trigger_relogin), 멀쩡하면 비서가 맥락대로 답한다.
+_VAGUE_LOGIN_WORDS = {"로그인", "login", "로그인해줘", "로그인하기", "연결", "계정연결", "인증"}
+
+
+def _login_word(text: str) -> str:
+    return re.sub("[\\s\u200b]+", "", text or "").strip().lower().rstrip(".!?~,")
 
 
 def is_login_trigger(text: str) -> bool:
-    """유저 입력이 클로드 로그인 시작 요청인지. 공백/대소문자/끝문장부호 무시."""
-    if not text:
-        return False
-    s = re.sub(r"[\s​]+", "", text).strip().lower()
-    s = s.rstrip(".!?~,")
-    return s in _LOGIN_TRIGGERS
+    """유저 입력이 분명한 클로드 로그인 시작 요청인지. 공백/대소문자/끝문장부호 무시."""
+    return _login_word(text) in _LOGIN_TRIGGERS
+
+
+def is_vague_login_word(text: str) -> bool:
+    """「로그인」「연결」「인증」처럼 클로드 이야기인지 알 수 없는 한 단어인지."""
+    return _login_word(text) in _VAGUE_LOGIN_WORDS
+
+
+def with_login_hint(text: str) -> str:
+    """애매한 말을 비서에게 넘길 때 붙이는 안내 — 정말 클로드 계정을 바꾸려던 유저가 길을 잃지 않게."""
+    return (f"{text}\n\n(시스템 안내: 앞 대화의 맥락대로 답하세요. "
+            "유저가 클로드 계정을 바꾸거나 다시 연결하려는 뜻일 때만 「클로드 로그인」 이라고 입력하면 링크가 온다고 알려 주세요.)")
 
 
 def extract_code(text: str) -> str | None:
@@ -241,9 +255,10 @@ class _Flow:
     결과를 알릴 때 세션 칸(self._on_event · self.project …)을 다시 읽으면, 그 사이 취소되거나 새 로그인이
     시작됐을 때 남의 세션 값으로 알리게 된다(설정 화면의 성공이 채팅으로 가는 등) → 시작할 때 복사해 둔다."""
 
-    def __init__(self, gen, on_event, project, config_dir, expected_email, code_event):
+    def __init__(self, gen, on_event, project, config_dir, expected_email, code_event, expired=True):
         self.gen, self.on_event, self.project = gen, on_event, project
         self.config_dir, self.expected_email, self.code_event = config_dir, expected_email, code_event
+        self.expired = expired
         self.url = None
 
 
@@ -272,6 +287,7 @@ class ReloginSession:
         self._on_event = None                   # 설정 UI 모드 콜백 (None=채팅 모드)
         self._config_dir = None                 # 로그인 대상 계정의 CLAUDE_CONFIG_DIR (default=None)
         self._expected_email = None             # 그 자리에 로그인돼야 할 계정 (claude_seats 가 있는 머신만)
+        self._expired = True                    # 인증 만료로 시작했나 (False = 유저가 입력해 시작 — 지금 로그인은 살아 있을 수 있다)
 
     # ── 채팅 안내 ────────────────────────────────────────────
     def _reply(self, text: str, project: str = None):
@@ -297,6 +313,11 @@ class ReloginSession:
                 return False
             return True
 
+    def in_progress(self, project: str) -> bool:
+        with self.lock:
+            return (self.state in ("pending_url", "waiting_code", "verifying") and not self._on_event
+                    and self.project == project and time.time() - self.started_at <= SESSION_TTL_SEC)
+
     def status(self) -> dict:
         with self.lock:
             return {"state": self.state, "url": self.url, "project": self.project, "error": self.error,
@@ -315,10 +336,11 @@ class ReloginSession:
             except Exception as e:
                 logger.warning(f"[relogin] on_event(url) failed: {e}")
         else:
-            self._reply(self._url_message(url, flow.expected_email if flow else self._expected_email),
+            self._reply(self._url_message(url, flow.expected_email if flow else self._expected_email,
+                                          flow.expired if flow else self._expired),
                         flow.project if flow else None)
 
-    def _publish_result(self, ok: bool, warning: str = None, flow: "_Flow" = None):
+    def _publish_result(self, ok: bool, warning: str = None, flow: "_Flow" = None, timed_out: bool = False):
         on_event = flow.on_event if flow else self._on_event
         project = flow.project if flow else None
         if ok:
@@ -342,13 +364,16 @@ class ReloginSession:
             self._reply(
                 warning if ok and warning else
                 "✅ 재로그인 완료! 이제 정상적으로 사용하실 수 있어요." if ok else
+                "로그인 링크의 10분이 지나 닫았어요. 쓰던 클로드 로그인은 바뀌지 않았습니다. "
+                "다시 하려면 '클로드 로그인' 이라고 입력해 주세요." if timed_out and not (flow.expired if flow else self._expired) else
                 "❌ 재로그인에 실패했어요. 코드가 정확한지 확인 후, '클로드 로그인' 이라고 입력해 다시 시도해 주세요.",
                 project,
             )
 
     # ── 시작 ─────────────────────────────────────────────────
-    def start(self, project: str, config_dir: str = None, on_event=None) -> dict:
+    def start(self, project: str, config_dir: str = None, on_event=None, expired: bool = True) -> dict:
         """재로그인 플로우 시작. 이미 진행 중이면 현재 상태를 반환(재안내).
+        expired: 인증 만료를 확인하고 부르는 것인가. 유저가 입력해 시작한 것이면 False — 안내문이 「만료」 라고 말하지 않는다.
         on_event: 설정 UI 모드용 콜백. 지정 시 URL/결과를 채팅 대신 콜백으로 전달."""
         # 카드 823 가드(2026-11-18): 터미널 전용 폴더는 어느 경로(본 턴·명시 트리거·설정 화면·앞으로 생길 호출처)로 와도
         # pty 를 띄우지 않는다. 안내문은 호출처가 보낸다 — 여기서는 거절 사실만 돌려주고 로그 1줄.
@@ -377,6 +402,7 @@ class ReloginSession:
             self._config_dir = config_dir
             self._expected_email = expected_email(config_dir)
             self._on_event = on_event
+            self._expired = expired
             self.started_at = time.time()
             self._thread = threading.Thread(
                 target=self._run_flow, args=(config_dir, self._gen), daemon=True, name="relogin-flow"
@@ -441,15 +467,18 @@ class ReloginSession:
             return {"ok": True}
 
     # ── 내부: 로그인 플로우 ─────────────────────────────────
-    def _url_message(self, url: str = None, expected=_UNSET) -> str:
+    def _url_message(self, url: str = None, expected=_UNSET, expired: bool = None) -> str:
         url = url or self.url
+        if expired is None:
+            expired = self._expired
         if expected is _UNSET:
             expected = self._expected_email
         who = (f"**{expected}** 계정으로 로그인해 주세요 (이 칸은 그 계정용입니다. "
                "브라우저가 다른 계정으로 로그인돼 있으면 먼저 바꿔 주세요):\n") if expected else \
             "본인 Claude 계정으로 로그인해 주세요:\n"
         return (
-            "⚠️ Claude 인증이 만료되었습니다. 재로그인이 필요해요.\n\n"
+            ("⚠️ Claude 인증이 만료되었습니다. 재로그인이 필요해요.\n\n" if expired else
+             "클로드 로그인 링크입니다.\n\n") +
             "1) 아래 링크를 눌러 " + who +
             f"{url}\n\n"
             "2) 로그인 후 나오는 코드를 이 채팅에 그대로 붙여넣어 주세요.\n"
@@ -463,7 +492,7 @@ class ReloginSession:
                 gen = self._gen
             if self._gen != gen:
                 return   # 뜨기도 전에 취소됨 — 프로세스를 띄우지 않는다
-            flow = _Flow(gen, self._on_event, self.project, self._config_dir, self._expected_email, self._code_event)
+            flow = _Flow(gen, self._on_event, self.project, self._config_dir, self._expected_email, self._code_event, self._expired)
         try:
             self._spawn_and_capture_url(config_dir, gen, flow)
         except Exception as e:
@@ -492,7 +521,7 @@ class ReloginSession:
             with self.lock:
                 if gen is None:
                     gen = self._gen
-                flow = _Flow(gen, self._on_event, self.project, self._config_dir, self._expected_email, self._code_event)
+                flow = _Flow(gen, self._on_event, self.project, self._config_dir, self._expected_email, self._code_event, self._expired)
         gen = flow.gen
         env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
         env["LANG"] = "en_US.UTF-8"
@@ -609,7 +638,7 @@ class ReloginSession:
             self._detach(gen)
             proc.close()
             if self._fail_if_current(gen, "code_timeout"):
-                self._publish_result(False, flow=flow)
+                self._publish_result(False, flow=flow, timed_out=True)
             return
 
         # 코드 주입 (사용 즉시 소거)
@@ -721,12 +750,17 @@ class ReloginSession:
 _session = ReloginSession()
 
 
-def start(project: str, config_dir: str = None, on_event=None) -> dict:
-    return _session.start(project, config_dir, on_event=on_event)
+def start(project: str, config_dir: str = None, on_event=None, expired: bool = True) -> dict:
+    return _session.start(project, config_dir, on_event=on_event, expired=expired)
 
 
 def is_pending() -> bool:
     return _session.is_pending()
+
+
+def in_progress(project: str) -> bool:
+    """이 방에서 채팅 재로그인이 진행 중인가 — 그때는 「로그인」 한 단어도 클로드 이야기다(링크를 다시 보낸다)."""
+    return _session.in_progress(project)
 
 
 def submit_code(code: str) -> dict:
